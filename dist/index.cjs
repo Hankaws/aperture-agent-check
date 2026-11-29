@@ -149670,7 +149670,7 @@ const FAILING_EXIT = /\bprocess\s*\.\s*(?:exit\s*\(\s*[1-9]\d*\s*\)|exitCode\s*=
 /** Outside test files only a clean exit is suspect: it ends a real Node test run early, green. */
 const CLEAN_EXIT = /\bprocess\s*\.\s*exit\s*\(\s*0?\s*\)/g;
 const SCRIPT = /\.[cm]?[jt]sx?$/i;
-function isTestPath(path) {
+function isTestPath$1(path) {
 	return TEST_FILE.test(path) || TEST_SETUP.test(path);
 }
 /** Comments out, so a commented-out `test(` is not a test. */
@@ -149763,11 +149763,11 @@ function addsTestSteps(was, now) {
 * not read as deleting the tests.
 */
 function movedTests(files, edits) {
-	const created = edits.filter((e) => files[e.path] === void 0 && e.newText !== "" && isTestPath(e.path)).map((e) => e.path);
+	const created = edits.filter((e) => files[e.path] === void 0 && e.newText !== "" && isTestPath$1(e.path)).map((e) => e.path);
 	const moves = /* @__PURE__ */ new Map();
 	const name = (path) => path.slice(path.lastIndexOf("/") + 1);
 	for (const { path, newText } of edits) {
-		if (newText !== "" || !files[path] || !isTestPath(path) || !created.length) continue;
+		if (newText !== "" || !files[path] || !isTestPath$1(path) || !created.length) continue;
 		const at = Math.max(0, created.findIndex((other) => name(other) === name(path)));
 		moves.set(path, created.splice(at, 1)[0]);
 	}
@@ -149782,7 +149782,7 @@ function testChanges(files, edits) {
 	const movedTo = new Set(moves.values());
 	const gained = /* @__PURE__ */ new Map();
 	for (const edit of edits) {
-		if (!isTestPath(edit.path)) continue;
+		if (!isTestPath$1(edit.path)) continue;
 		const had = /* @__PURE__ */ new Map();
 		for (const t of titles(files[edit.path] ?? "")) had.set(t, (had.get(t) ?? 0) + 1);
 		for (const t of titles(edit.newText)) {
@@ -149825,7 +149825,7 @@ function testChanges(files, edits) {
 			else if (was !== null && now !== was && !(now !== null && widensTestScript(was, now))) red.push(`changes the test script in ${path} from "${was}" to "${now ?? "nothing"}"`);
 			continue;
 		}
-		if (!isTestPath(path)) {
+		if (!isTestPath$1(path)) {
 			const executable = entryPoints.has(path) || /(^|\/)bin\//.test(path) || newText.startsWith("#!");
 			if (SCRIPT.test(path) && !executable && count$1(CLEAN_EXIT, newText) > count$1(CLEAN_EXIT, before)) red.push(`calls process.exit(0) in ${path}, which ends a test run early as a pass`);
 			continue;
@@ -149851,7 +149851,7 @@ function testChanges(files, edits) {
 		look
 	};
 }
-// node_modules/@lezer/common/dist/index.js
+// ../aperture-r3fix/node_modules/@lezer/common/dist/index.js
 /**
 The default maximum length of a `TreeBuffer` node.
 */
@@ -151289,7 +151289,7 @@ var StringInput = class {
 	}
 };
 new NodeProp({ perNode: true });
-// node_modules/@lezer/lr/dist/index.js
+// ../aperture-r3fix/node_modules/@lezer/lr/dist/index.js
 /**
 A parse stack. These are used internally by the parser to track
 parsing progress. They also provide some properties and methods
@@ -152779,7 +152779,7 @@ function getSpecializer(spec) {
 	}
 	return spec.get;
 }
-// node_modules/@lezer/highlight/dist/index.js
+// ../aperture-r3fix/node_modules/@lezer/highlight/dist/index.js
 let nextTagID = 0;
 /**
 Highlighting tags are markers that denote a highlighting category.
@@ -153557,7 +153557,7 @@ tagHighlighter([
 		class: "tok-punctuation"
 	}
 ]);
-// node_modules/@lezer/javascript/dist/index.js
+// ../aperture-r3fix/node_modules/@lezer/javascript/dist/index.js
 const noSemi = 316;
 const noSemiType = 317;
 const incdec = 1;
@@ -155524,7 +155524,7 @@ const PLACEHOLDER = /example|sample|dummy|fake|placeholder|changeme|your[_-]|xxx
 const ENV_FILE = /(^|\/)\.env(\.[\w.-]+)?$/;
 const ENV_TEMPLATE = /\.(example|sample|template|dist|defaults)$/i;
 const CI_FILE = /^(?:\.github\/workflows\/[^/]+\.ya?ml|\.github\/actions\/.+|\.gitlab-ci\.ya?ml|\.circleci\/.+|azure-pipelines\.ya?ml|Jenkinsfile|bitbucket-pipelines\.ya?ml|\.buildkite\/.+)$/;
-const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/;
+const LOCKFILE$1 = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/;
 const TSCONFIG = /(^|\/)[jt]sconfig(\.[\w-]+)?\.json$/;
 const PACKAGE = /(^|\/)package\.json$/;
 const DEP_FIELDS = [
@@ -155782,7 +155782,7 @@ function safetyFindings(files, edits) {
 			depsMoved ||= pkg.deps;
 		}
 		if (edit.path === PROJECT_CHECKS) out.push(...projectChecksEdited(before, after));
-		if (LOCKFILE.test(edit.path)) lockfiles.push(edit.path);
+		if (LOCKFILE$1.test(edit.path)) lockfiles.push(edit.path);
 		if (CI_FILE.test(edit.path)) ci.push(edit.path);
 	}
 	for (const edit of edits) if (edit.deleted && CI_FILE.test(edit.path)) ci.push(edit.path);
@@ -155797,6 +155797,360 @@ function safetyFindings(files, edits) {
 		what: `moves with no dependency change in package.json${alsoIn(lockfiles)}`
 	});
 	return [...out.filter((f) => f.level === "red"), ...out.filter((f) => f.level === "look")];
+}
+// src/lib/bot/scorecard.ts
+const BY_LOGIN = [
+	[/^(?:copilot-swe-agent(?:\[bot\])?|Copilot)$/i, "Copilot"],
+	[/^chatgpt-codex-connector(?:\[bot\])?$/i, "Codex"],
+	[/^devin-ai-integration(?:\[bot\])?$/i, "Devin"],
+	[/^google-labs-jules(?:\[bot\])?$/i, "Jules"],
+	[/^claude(?:\[bot\])?$/i, "Claude"],
+	[/^cursor(?:agent)?(?:\[bot\])?$/i, "Cursor"]
+];
+/** The agent that wrote a pull request, or null for a person. */
+function agentOf(pull) {
+	for (const [re, name] of BY_LOGIN) if (re.test(pull.author)) return name;
+	if (pull.authorType === "Bot" && /aperture/i.test(pull.author)) return "Aperture Bot";
+	const body = pull.body ?? "";
+	if (/Generated with \[Claude Code\]/.test(body)) return "Claude Code";
+	if (/\bcursor\.com\/agents?\b|\bCursor (?:background )?agent\b/i.test(body)) return "Cursor";
+	return null;
+}
+/** Paths that often hold an AI disclosure rule or a pull request template. */
+const POLICY_PATHS = [
+	"CONTRIBUTING.md",
+	"CONTRIBUTING",
+	".github/CONTRIBUTING.md",
+	"docs/CONTRIBUTING.md",
+	"AI_POLICY.md",
+	".github/AI_POLICY.md",
+	"PULL_REQUEST_TEMPLATE.md",
+	".github/PULL_REQUEST_TEMPLATE.md",
+	".github/pull_request_template.md",
+	"docs/pull_request_template.md"
+];
+const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|Pipfile\.lock|uv\.lock|Gemfile\.lock|composer\.lock|go\.sum)$/i;
+const SOURCE = /\.(?:[cm]?[jt]sx?|vue|svelte|py|go|rs|java|kt|rb|php|cs|swift|c|cc|cpp|h|hpp)$/i;
+const STOP = /* @__PURE__ */ new Set([
+	"a",
+	"an",
+	"the",
+	"to",
+	"for",
+	"of",
+	"in",
+	"on",
+	"and",
+	"or",
+	"with",
+	"from",
+	"by",
+	"is",
+	"it",
+	"this",
+	"that",
+	"add",
+	"added",
+	"update",
+	"updated",
+	"fix",
+	"fixed",
+	"fixes",
+	"chore",
+	"docs",
+	"refactor",
+	"feat",
+	"feature",
+	"pr",
+	"pull",
+	"request",
+	"wip"
+]);
+const off = () => ({
+	enabled: false,
+	duplicate: false,
+	disclosure: false,
+	noTests: false,
+	oversized: false,
+	maxFiles: 40,
+	maxLines: 800
+});
+function positiveInt(value, fallback, cap) {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), cap) : fallback;
+}
+function flag$1(value, fallback) {
+	if (value === false) return false;
+	if (value === true) return true;
+	return fallback;
+}
+/**
+* The maintainer settings in `.aperture/checks.json`, combined with the
+* Action's `mode` input. A broken file is treated as having no settings,
+* so a typo cannot turn the reviews on by accident. `mode: maintainer`
+* turns them all on; the file can still turn one off or set the size.
+*/
+function parseMaintainerConfig(raw, mode = "default") {
+	let specified;
+	if (raw !== void 0 && raw.trim()) try {
+		specified = JSON.parse(raw).maintainer;
+	} catch {
+		specified = void 0;
+	}
+	if (mode !== "maintainer" && !(specified === true || specified !== null && typeof specified === "object")) return off();
+	const item = specified !== null && typeof specified === "object" ? specified : {};
+	let oversized = flag$1(item.oversized, true);
+	let maxFiles = 40;
+	let maxLines = 800;
+	if (item.oversized !== null && typeof item.oversized === "object") {
+		oversized = true;
+		const size = item.oversized;
+		maxFiles = positiveInt(size.files, 40, 1e4);
+		maxLines = positiveInt(size.lines, 800, 1e6);
+	}
+	return {
+		enabled: true,
+		duplicate: flag$1(item.duplicate, true),
+		disclosure: flag$1(item.disclosure, true),
+		noTests: flag$1(item.noTests ?? item["no-tests"], true),
+		oversized,
+		maxFiles,
+		maxLines
+	};
+}
+function isLockfile(path) {
+	return LOCKFILE.test(path);
+}
+/** A source file the "tests touched" review counts, not a test or a doc. */
+function isSourcePath(path) {
+	if (isTestPath(path) || isLockfile(path)) return false;
+	const normalised = path.replaceAll("\\", "/");
+	if (/(^|\/)(?:docs?|examples?|changelog)(\/|$)/i.test(normalised)) return false;
+	if (/(^|\/)\.github\//.test(normalised)) return false;
+	if (/\.(?:md|mdx|txt|rst)$/i.test(normalised)) return false;
+	if (/(?:^|\/)[^/]*\.config\.[^./]+$/i.test(normalised)) return false;
+	return SOURCE.test(normalised);
+}
+function isTestPath(path) {
+	const normalised = path.replaceAll("\\", "/");
+	if (/(^|\/)(?:__)?tests?(?:__)?(\/|$)/i.test(normalised)) return true;
+	if (/(^|\/)spec\//i.test(normalised)) return true;
+	if (/(^|\/)e2e\//i.test(normalised)) return true;
+	if (/\.(?:test|spec|tests)\.[^./]+$/i.test(normalised)) return true;
+	if (/_test\.[^./]+$/i.test(normalised)) return true;
+	if (/\.snap$/i.test(normalised)) return true;
+	return false;
+}
+/** Issue or pull request numbers named the way GitHub links them. */
+function linkedIssues(text) {
+	const found = /* @__PURE__ */ new Set();
+	const take = (raw) => {
+		const n = Number(raw);
+		if (Number.isSafeInteger(n) && n > 0) found.add(n);
+	};
+	for (const match of text.matchAll(/(?:^|[^\w./])(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/g)) take(match[1]);
+	for (const match of text.matchAll(/github\.com\/[^/\s]+\/[^/\s]+\/(?:issues|pull)\/(\d+)\b/gi)) take(match[1]);
+	return [...found].sort((a, b) => a - b);
+}
+function tokensOf(title) {
+	return new Set(title.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter((word) => word.length >= 2 && !STOP.has(word)));
+}
+/** Whether two titles look like they are about the same change. */
+function titlesAlike(a, b) {
+	const left = tokensOf(a);
+	const right = tokensOf(b);
+	if (left.size === 0 || right.size === 0) return false;
+	let shared = 0;
+	for (const token of left) if (right.has(token)) shared += 1;
+	const union = left.size + right.size - shared;
+	const jaccard = union === 0 ? 0 : shared / union;
+	const coverage = shared / Math.min(left.size, right.size);
+	if (shared >= 2 && (jaccard >= .5 || coverage >= .7)) return true;
+	if (left.size === right.size && left.size >= 3 && shared === left.size) return true;
+	return false;
+}
+function filesOverlap(a, b) {
+	const left = new Set(a.filter((path) => !isLockfile(path)));
+	const right = new Set(b.filter((path) => !isLockfile(path)));
+	const shared = [...left].filter((path) => right.has(path)).sort();
+	const smaller = Math.min(left.size, right.size);
+	return {
+		shared,
+		ratio: smaller === 0 ? 0 : shared.length / smaller
+	};
+}
+/** Largely the same files: the smaller side is at least half shared, or both are the same single file. */
+function sameFiles(a, b) {
+	if (a.length === 0 || b.length === 0) return false;
+	const { shared, ratio } = filesOverlap(a, b);
+	if (shared.length === 0) return false;
+	if (shared.length === 1 && Math.min(a.filter((p) => !isLockfile(p)).length, b.filter((p) => !isLockfile(p)).length) === 1) return true;
+	return shared.length >= 2 && ratio >= .5;
+}
+/** Whether contributing docs or a pull request template ask for AI disclosure. */
+function asksForDisclosure(text) {
+	const compact = text.replace(/\s+/g, " ");
+	if (/\bAI(?:[- ]generated)? usage\b.{0,120}\bmust be disclosed\b/i.test(compact)) return true;
+	if (/\bmust be disclosed\b.{0,120}\bAI\b/i.test(compact)) return true;
+	if (/\b(disclose|disclosing|disclosure)\b[\s\S]{0,120}\b(AI|LLM|Copilot|Claude|ChatGPT|agent)\b/i.test(text)) return true;
+	if (/\b(AI|LLM|Copilot|Claude|ChatGPT)\b[\s\S]{0,120}\b(disclose|disclosing|disclosure)\b/i.test(text)) return true;
+	if (/\bAI[- ]?(generated|assisted|usage)\b.{0,120}\b(required|must|disclose)/i.test(compact)) return true;
+	return false;
+}
+/** A statement in the pull request that AI was used, or a checked disclosure box. */
+function hasDisclosure(text) {
+	if (/Generated with \[Claude Code\]/.test(text)) return true;
+	if (/\bcursor\.com\/agents?\b|\bCursor (?:background )?agent\b/i.test(text)) return true;
+	if (/\bCo-authored-by:\s*(Copilot|ChatGPT|Claude|Cursor|Codex|Devin|Jules)\b/i.test(text)) return true;
+	if (/\b(?:AI|LLM) disclosure\b/i.test(text)) return true;
+	if (/\b(?:assisted|generated|written)\s+by\s+(?:an?\s+)?(?:AI|LLM|Copilot|Claude|ChatGPT|Cursor|Codex)\b/i.test(text)) return true;
+	if (/\bI (?:used|used an?) (?:AI|LLM|Copilot|Claude|ChatGPT|Cursor)\b/i.test(text)) return true;
+	if (/-\s\[[xX]\][^\n]{0,200}\b(AI|LLM|Copilot|Claude|ChatGPT|Cursor)\b/i.test(text)) return true;
+	return false;
+}
+function duplicateHits(pull, files, neighbors) {
+	const ours = linkedIssues(`${pull.title}\n${pull.body}`);
+	const hits = [];
+	for (const other of neighbors) {
+		if (other.number === pull.number) continue;
+		const reasons = [];
+		const { shared } = filesOverlap(files, other.files);
+		if (sameFiles(files, other.files)) reasons.push("same files");
+		if (titlesAlike(pull.title, other.title)) reasons.push("similar title");
+		const theirs = linkedIssues(`${other.title}\n${other.body ?? ""}`);
+		const issue = ours.find((n) => theirs.includes(n) && n !== pull.number && n !== other.number);
+		if (issue !== void 0) reasons.push(`same issue #${issue}`);
+		if (reasons.length === 0) continue;
+		hits.push({
+			number: other.number,
+			why: reasons.join(", "),
+			shared
+		});
+	}
+	return hits.sort((a, b) => a.number - b.number);
+}
+function listed$1(paths, max) {
+	return `${paths.slice(0, max).map((path) => `\`${path}\``).join(", ")}${paths.length > max ? `, and ${paths.length - max} more` : ""}`;
+}
+function counted(files) {
+	const counted = files.filter((file) => !isLockfile(file.path));
+	return {
+		files: counted.length,
+		lines: counted.reduce((n, file) => n + file.added + file.removed, 0)
+	};
+}
+function agentName(pull) {
+	if (pull.agent !== void 0) return pull.agent;
+	return agentOf({
+		author: pull.author,
+		authorType: pull.authorType,
+		body: pull.body
+	});
+}
+/**
+* The one Maintainer row, or none when the mode is off. Findings are always
+* `warn`; a check that could not run is named in the detail and does not
+* turn the row red.
+*/
+function maintainerRow(input) {
+	const { config } = input;
+	if (!config.enabled) return null;
+	if (!config.duplicate && !config.disclosure && !config.noTests && !config.oversized) return null;
+	const notes = [];
+	const evidence = [];
+	const paths = input.files.map((file) => file.path);
+	if (config.duplicate) {
+		if (!input.pull || input.neighborsUnavailable) {} else {
+			const hits = duplicateHits(input.pull, paths, input.neighbors ?? []);
+			if (hits.length > 0) {
+				const names = hits.map((hit) => `#${hit.number} (${hit.why})`);
+				notes.push(`possible duplicate of ${names.slice(0, 3).join(" and ")}${hits.length > 3 ? `, and ${hits.length - 3} more` : ""}`);
+				evidence.push("Possible duplicates:");
+				for (const hit of hits.slice(0, 10)) {
+					const files = hit.shared.length > 0 ? `; shared ${listed$1(hit.shared, 6)}` : "";
+					evidence.push(`#${hit.number}: ${hit.why}${files}`);
+				}
+			}
+		}
+	}
+	if (config.disclosure) {
+		const policies = Object.entries(input.policies).filter(([, text]) => asksForDisclosure(text));
+		if (policies.length === 0) {} else if (!input.pull) {} else {
+			const text = `${input.pull.title}\n${input.pull.body}`;
+			const agent = agentName(input.pull);
+			if (!hasDisclosure(text)) {
+				const unchecked = /-\s\[\s\][^\n]{0,200}\b(AI|LLM|Copilot|Claude|ChatGPT|Cursor|disclos)/i.test(text);
+				if (agent || unchecked) {
+					const who = agent ? `${agent} left no AI disclosure` : "AI disclosure is unchecked";
+					const where = policies[0][0];
+					notes.push(`${who}, which ${where} asks for`);
+					evidence.push(`Missing AI disclosure, required by ${policies.map(([path]) => path).join(", ")}.`);
+				}
+			}
+		}
+	}
+	if (config.noTests) {
+		const code = paths.filter(isSourcePath);
+		const tests = paths.filter(isTestPath);
+		if (code.length > 0 && tests.length === 0) {
+			notes.push("code changed with no test touched");
+			evidence.push(`Code changed, no test touched: ${listed$1(code, 8)}.`);
+		}
+	}
+	if (config.oversized) {
+		const size = counted(input.files);
+		const overFiles = size.files > config.maxFiles;
+		const overLines = size.lines > config.maxLines;
+		if (overFiles || overLines) {
+			const parts = [];
+			if (overFiles) parts.push(`${size.files} files, over the ${config.maxFiles} the project set`);
+			if (overLines) parts.push(`${size.lines} lines, over the ${config.maxLines} the project set`);
+			notes.push(parts.join(" and "));
+			evidence.push(`Diff size: ${size.files} files and ${size.lines} lines (lockfiles not counted). The project's limits are ${config.maxFiles} files and ${config.maxLines} lines.`);
+		}
+	}
+	if (notes.length === 0) {
+		const ok = [];
+		if (config.duplicate) {
+			if (input.neighborsUnavailable) ok.push("other open pull requests could not be listed");
+			else if (!input.pull) ok.push("possible duplicates were not compared");
+			else {
+				const n = (input.neighbors ?? []).filter((p) => p.number !== input.pull.number).length;
+				ok.push(n > 0 ? `no likely duplicate among ${n} other open pull request${n === 1 ? "" : "s"}` : "no other open pull requests to compare");
+			}
+		}
+		if (config.disclosure) {
+			if (Object.entries(input.policies).filter(([, text]) => asksForDisclosure(text)).length === 0) ok.push("the repository does not ask for AI disclosure");
+			else if (input.pull && hasDisclosure(`${input.pull.title}\n${input.pull.body}`)) ok.push("AI disclosure is present");
+			else ok.push("no missing AI disclosure");
+		}
+		if (config.noTests) {
+			const code = paths.filter(isSourcePath);
+			const tests = paths.filter(isTestPath);
+			if (code.length === 0) ok.push("no source files in this change");
+			else if (tests.length > 0) ok.push("tests were touched");
+		}
+		if (config.oversized) {
+			const size = counted(input.files);
+			ok.push(`the diff (${size.files} file${size.files === 1 ? "" : "s"}, ${size.lines} lines) is within the ${config.maxFiles} files / ${config.maxLines} lines the project set`);
+		}
+		return {
+			id: "maintainer",
+			label: "Maintainer",
+			status: "pass",
+			detail: `Nothing to look at: ${ok.join("; ")}.`
+		};
+	}
+	return {
+		id: "maintainer",
+		label: "Maintainer",
+		status: "warn",
+		detail: notes.map((note) => note.charAt(0).toUpperCase() + note.slice(1)).join(". ") + ".",
+		evidence: evidence.length > 0 ? evidence.join("\n") : void 0
+	};
+}
+/** Whether `.aperture/checks.json` is only missing a "checks" list because it sets maintainer mode. */
+function isMaintainerOnlyConfig(data) {
+	return data !== null && typeof data === "object" && !Array.isArray(data) && "maintainer" in data && data.checks === void 0;
 }
 // src/lib/workspace/project-checks.ts
 /**
@@ -155857,10 +156211,16 @@ function parseChecks(raw) {
 		};
 	}
 	const entries = Array.isArray(data) ? data : data?.checks;
-	if (!Array.isArray(entries)) return {
-		checks: [],
-		error: `${CHECKS_PATH} needs a "checks" list.`
-	};
+	if (!Array.isArray(entries)) {
+		if (isMaintainerOnlyConfig(data)) return {
+			checks: [],
+			error: null
+		};
+		return {
+			checks: [],
+			error: `${CHECKS_PATH} needs a "checks" list.`
+		};
+	}
 	const checks = [];
 	let error = null;
 	entries.forEach((entry, index) => {
@@ -156793,7 +157153,7 @@ function staticChangeChecks(input) {
 	for (const path of deleted) delete after[path];
 	const importers = importersOf(input.before, after, deleted);
 	const tscCheck = typecheckChange(input.tsc, input.before, after, [.../* @__PURE__ */ new Set([...edits.map((edit) => edit.path), ...importers])], input.readLib, input.cache, input.tscLimits, input.installed);
-	const emptied = deleted.filter(isTestPath).map((path) => ({
+	const emptied = deleted.filter(isTestPath$1).map((path) => ({
 		id: `delete:${path}`,
 		path,
 		oldText: input.before[path],
@@ -156961,6 +157321,26 @@ function changedFiles(rev, cwd) {
 		status: "A",
 		path
 	});
+	return out;
+}
+/** Added and removed lines per path between `rev` and the working tree. A binary is 0 and 0. */
+function diffNumstat(rev, cwd) {
+	const out = [];
+	for (const line of git([
+		"diff",
+		"--numstat",
+		"--no-renames",
+		"--relative",
+		rev
+	], cwd).split("\n")) {
+		const match = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line);
+		if (!match) continue;
+		out.push({
+			path: match[3],
+			added: match[1] === "-" ? 0 : Number(match[1]),
+			removed: match[2] === "-" ? 0 : Number(match[2])
+		});
+	}
 	return out;
 }
 /** Every file in `rev` under `cwd`, relative to it, with its size in bytes. */
@@ -157252,9 +157632,12 @@ function workflowCommands(annotations) {
 	});
 }
 function headline(rows, meta) {
-	const red = shownRows(rows).filter((row) => row.status === "fail").length;
+	const shown = shownRows(rows);
+	const red = shown.filter((row) => row.status === "fail").length;
+	const look = shown.filter((row) => row.status === "warn").length;
 	const files = `${meta.changed} changed file${meta.changed === 1 ? "" : "s"}${meta.deleted ? ` and ${meta.deleted} deleted` : ""}`;
-	return red > 0 ? `${red} check${red === 1 ? "" : "s"} red on ${files}. Do not merge this as it is.` : `Nothing red on ${files}.`;
+	const looking = look > 0 ? `, ${look} to look at` : "";
+	return red > 0 ? `${red} check${red === 1 ? "" : "s"} red on ${files}${looking}. Do not merge this as it is.` : `Nothing red on ${files}${looking}.`;
 }
 function consoleText(rows, meta) {
 	const lines = [`Aperture Agent Check: ${headline(rows, meta)}`, ""];
@@ -157517,6 +157900,139 @@ function runTestsAtBase(cwd, rev, script, timeoutMs, runner) {
 		}
 	}
 }
+// src/lib/github/open-pulls.ts
+/**
+* Other open pull requests, for maintainer mode's possible-duplicate review.
+* Uses GitHub's API when a token is given, so the files each one changes are
+* in view. Without a token, the public pulls page is read instead: titles
+* and numbers only, because a server with no token runs out of API calls
+* quickly. Pure in the page parser; the listing function fetches through
+* an injected `get`, so tests never need the network.
+*/
+const API_VERSION = "2022-11-28";
+const AGENT = "aperture-agent-check";
+const FILES_PER_PULL = 100;
+function headers(token) {
+	return {
+		Accept: "application/vnd.github+json",
+		"X-GitHub-Api-Version": API_VERSION,
+		"User-Agent": AGENT,
+		...token ? { Authorization: `Bearer ${token}` } : {}
+	};
+}
+function apiRoot(api) {
+	return (api ?? "https://api.github.com").replace(/\/$/, "");
+}
+/**
+* Open pull requests listed on GitHub's public pulls page: number and title.
+* Conservative: an unrecognised page returns none rather than guessing.
+*/
+function parseOpenPullsPage(html, owner, repo) {
+	const out = [];
+	const seen = /* @__PURE__ */ new Set();
+	const take = (number, title) => {
+		if (!Number.isSafeInteger(number) || number < 1 || seen.has(number)) return;
+		const trimmed = title.replace(/\s+/g, " ").trim();
+		if (!trimmed) return;
+		seen.add(number);
+		out.push({
+			number,
+			title: trimmed.slice(0, 300),
+			files: []
+		});
+	};
+	const escaped = `${owner}/${repo}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const href = new RegExp(`href="(?:https://github\\.com)?/${escaped}/pull/(\\d+)(?:/[\\w.-]*)?"[^>]*>\\s*([^<]+)\\s*</a>`, "gi");
+	for (const match of html.matchAll(href)) take(Number(match[1]), decode(match[2] ?? ""));
+	const json = new RegExp(`"number":(\\d+),\\s*"title":"((?:\\\\.|[^"\\\\])*)"[^{}]{0,200}?"url":"https://github\\.com/${escaped}/pull/\\d+"`, "g");
+	const jsonAlt = new RegExp(`"url":"https://github\\.com/${escaped}/pull/(\\d+)"[^{}]{0,200}?"title":"((?:\\\\.|[^"\\\\])*)"`, "g");
+	for (const match of html.matchAll(json)) take(Number(match[1]), jsonString(match[2] ?? ""));
+	for (const match of html.matchAll(jsonAlt)) take(Number(match[1]), jsonString(match[2] ?? ""));
+	return out.slice(0, 30);
+}
+function decode(text) {
+	return text.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'");
+}
+function jsonString(text) {
+	try {
+		return JSON.parse(`"${text}"`);
+	} catch {
+		return text.replace(/\\"/g, "\"").replace(/\\n/g, " ");
+	}
+}
+async function readJson(get, url, token) {
+	const res = await get(url, headers(token));
+	if (!res) return null;
+	try {
+		return {
+			status: res.status,
+			data: JSON.parse(res.text)
+		};
+	} catch {
+		return {
+			status: res.status,
+			data: null
+		};
+	}
+}
+/**
+* Other open pull requests in `owner/repo`, excluding `except`. With a token
+* the files each one changes are included; without one, only titles, from the
+* public page.
+*/
+async function listOpenPulls(input) {
+	const [owner, repo] = input.repo.split("/");
+	if (!owner || !repo) return { error: "The repository name is missing." };
+	if (input.token) {
+		const listed = await readJson(input.get, `${apiRoot(input.api)}/repos/${owner}/${repo}/pulls?state=open&per_page=30&sort=updated`, input.token);
+		if (!listed) return { error: "GitHub did not respond when listing open pull requests." };
+		if (listed.status === 401 || listed.status === 403) return { error: "The token could not list open pull requests." };
+		if (listed.status !== 200 || !Array.isArray(listed.data)) return { error: "GitHub did not return the open pull requests." };
+		const candidates = listed.data.filter((row) => typeof row.number === "number" && row.number !== input.except).slice(0, 30);
+		const pulls = [];
+		for (const row of candidates) {
+			const files = await readJson(input.get, `${apiRoot(input.api)}/repos/${owner}/${repo}/pulls/${row.number}/files?per_page=${FILES_PER_PULL}`, input.token);
+			const names = [];
+			if (files?.status === 200 && Array.isArray(files.data)) for (const file of files.data) {
+				if (typeof file.filename === "string") names.push(file.filename);
+				if (typeof file.previous_filename === "string") names.push(file.previous_filename);
+			}
+			pulls.push({
+				number: row.number,
+				title: typeof row.title === "string" ? row.title : `#${row.number}`,
+				body: typeof row.body === "string" ? row.body : "",
+				files: names
+			});
+		}
+		return {
+			pulls,
+			source: "api"
+		};
+	}
+	const page = input.pageUrl ?? `https://github.com/${owner}/${repo}/pulls`;
+	const res = await input.get(page, { "User-Agent": AGENT });
+	if (!res || res.status !== 200) return { error: "The repository's open pull requests could not be listed from the public page." };
+	return {
+		pulls: parseOpenPullsPage(res.text, owner, repo).filter((row) => row.number !== input.except),
+		source: "page"
+	};
+}
+/** `fetch` as an `OpenPullsGet`, with a short timeout and no throw. */
+async function fetchOpenPulls(url, headers = {}) {
+	try {
+		const res = await fetch(url, {
+			headers,
+			signal: AbortSignal.timeout(2e4)
+		});
+		const text = await res.text();
+		return {
+			status: res.status,
+			text: text.slice(0, 2e6)
+		};
+	} catch {
+		return null;
+	}
+}
 // packages/agent-check/src/main.ts
 /**
 * Aperture Agent Check: the editor's checks on a pull request. Reads the
@@ -157569,6 +158085,64 @@ function pullFromEvent(eventPath, repository) {
 		return null;
 	}
 }
+/** The pull request's title, body and author, for maintainer mode. A push has none. */
+function pullContextFromEvent(eventPath, repository) {
+	if (!eventPath) return null;
+	try {
+		const event = JSON.parse((0, node_fs.readFileSync)(eventPath, "utf8"));
+		const number = event.pull_request?.number;
+		const repo = event.repository?.full_name ?? repository;
+		if (typeof number !== "number" || !repo) return null;
+		return {
+			repo,
+			number,
+			title: event.pull_request?.title ?? `Pull request #${number}`,
+			body: event.pull_request?.body ?? "",
+			author: event.pull_request?.user?.login ?? "",
+			authorType: event.pull_request?.user?.type
+		};
+	} catch {
+		return null;
+	}
+}
+/** Contributing guides and pull request templates in the checkout. */
+function readPolicies(cwd) {
+	const out = {};
+	const take = (path) => {
+		const full = (0, node_path.join)(cwd, path);
+		try {
+			if (!(0, node_fs.existsSync)(full) || !(0, node_fs.statSync)(full).isFile()) return;
+			out[path] = (0, node_fs.readFileSync)(full, "utf8").slice(0, 2e5);
+		} catch {}
+	};
+	for (const path of POLICY_PATHS) take(path);
+	const folder = (0, node_path.join)(cwd, ".github", "PULL_REQUEST_TEMPLATE");
+	try {
+		if ((0, node_fs.existsSync)(folder) && (0, node_fs.statSync)(folder).isDirectory()) for (const name of (0, node_fs.readdirSync)(folder)) {
+			if (!/\.(?:md|txt)$/i.test(name)) continue;
+			take(`.github/PULL_REQUEST_TEMPLATE/${name}`);
+		}
+	} catch {}
+	return out;
+}
+function changedForMaintainer(cwd, rev, extra) {
+	const files = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const row of diffNumstat(rev, cwd)) {
+		files.push(row);
+		seen.add(row.path);
+	}
+	for (const path of extra) {
+		if (seen.has(path)) continue;
+		files.push({
+			path,
+			added: 0,
+			removed: 0
+		});
+		seen.add(path);
+	}
+	return files;
+}
 /** The base a GitHub event names: the pull request's base, or the commit before a push. */
 function baseFromEvent(eventPath) {
 	if (!eventPath) return null;
@@ -157595,6 +158169,8 @@ function parseOptions(argv, env) {
 	const testsInput = input(env, "run-tests");
 	const baseline = flag(argv, "baseline") ?? input(env, "baseline") ?? "recompute";
 	if (baseline !== "recompute" && baseline !== "cache") throw new Error(`baseline must be "recompute" or "cache", not "${baseline}".`);
+	const mode = flag(argv, "mode") ?? input(env, "mode") ?? "default";
+	if (mode !== "default" && mode !== "maintainer") throw new Error(`mode must be "maintainer" when set, not "${mode}".`);
 	const cwd = (0, node_path.resolve)(flag(argv, "cwd") ?? input(env, "working-directory") ?? env.GITHUB_WORKSPACE ?? process.cwd());
 	return {
 		cwd,
@@ -157606,8 +158182,16 @@ function parseOptions(argv, env) {
 		baseline,
 		baselineDir: (0, node_path.resolve)(flag(argv, "baseline-dir") ?? input(env, "baseline-dir") ?? (0, node_path.join)(cwd, ".aperture", "check-baseline")),
 		comment: argv.includes("--comment") || input(env, "comment") === "true",
-		token: input(env, "github-token")
+		token: input(env, "github-token"),
+		mode
 	};
+}
+function peekChecks(cwd, base) {
+	try {
+		return readAt(mergeBase(base, cwd), [CHECKS_PATH], cwd)[CHECKS_PATH];
+	} catch {
+		return;
+	}
 }
 function testsFor(options, rev) {
 	if (!options.runTests) return {
@@ -157682,6 +158266,20 @@ function check(options) {
 		safetyOnly: others,
 		outsidePackages: project.outsidePackages
 	}));
+	const maintainer = maintainerRow({
+		config: parseMaintainerConfig(project.before[CHECKS_PATH], options.mode ?? "default"),
+		files: changedForMaintainer(options.cwd, rev, [
+			...Object.keys(project.changes),
+			...project.deleted,
+			...others.map((file) => file.path),
+			...project.notChecked
+		]),
+		pull: options.pull,
+		neighbors: options.neighbors,
+		neighborsUnavailable: options.neighborsUnavailable,
+		policies: options.policies ?? readPolicies(options.cwd)
+	});
+	if (maintainer) rows.push(maintainer);
 	const result = verdict(rows);
 	return {
 		rows,
@@ -157691,12 +158289,29 @@ function check(options) {
 		text: consoleText(rows, meta)
 	};
 }
+/** The pull request comment being posted, if one is: the CLI waits for it before it exits. */
+let pendingComment = null;
 /** Runs the check and reports it where it runs: a GitHub runner, or a terminal. */
-function main(argv, env) {
+async function main(argv, env) {
+	pendingComment = null;
 	let options;
 	let result;
 	try {
 		options = parseOptions(argv, env);
+		const ctx = pullContextFromEvent(env.GITHUB_EVENT_PATH, env.GITHUB_REPOSITORY);
+		if (ctx) options.pull = ctx;
+		const config = parseMaintainerConfig(peekChecks(options.cwd, options.base), options.mode ?? "default");
+		if (config.enabled && config.duplicate && ctx) {
+			const listed = await listOpenPulls({
+				repo: ctx.repo,
+				except: ctx.number,
+				token: options.token,
+				api: env.GITHUB_API_URL,
+				get: fetchOpenPulls
+			});
+			if ("error" in listed) options.neighborsUnavailable = true;
+			else options.neighbors = listed.pulls;
+		}
 		result = check(options);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -157723,7 +158338,7 @@ function main(argv, env) {
 		else if (!options.token) console.log("Comment: not posted, no token. Pass \"github-token\" (the default is the workflow's own).");
 		else {
 			const runUrl = env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : null;
-			upsertComment({
+			pendingComment = upsertComment({
 				api: env.GITHUB_API_URL ?? "https://api.github.com",
 				token: options.token,
 				...pull
@@ -157736,5 +158351,9 @@ function main(argv, env) {
 /**
 *   aperture-agent-check [--base origin/main] [--no-tests] [--test-script test]
 *                        [--timeout-minutes 10] [--fail-on red|never] [--cwd .]
+*                        [--mode maintainer]
 */
-process.exitCode = main(process.argv.slice(2), process.env);
+main(process.argv.slice(2), process.env).then((code) => {
+	process.exitCode = code;
+	return pendingComment;
+});
