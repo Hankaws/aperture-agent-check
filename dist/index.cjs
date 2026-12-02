@@ -149755,7 +149755,7 @@ const ERROR_MS = 3e4;
 const AGENT$1 = "aperture-agent-check";
 const NPM_HOSTS = /* @__PURE__ */ new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);
 const PACKAGE$1 = /(^|\/)package\.json$/;
-const NPM_LOCK = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/;
+const NPM_LOCK$1 = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/;
 /** A version specifier that is not a registry version, so the public registry does not apply. */
 const SKIP_SPEC = /^(?:workspace:|file:|link:|portal:|catalog:|npm:|jsr:|patch:|git(?:\+[a-z]+)?:|github:|gitlab:|bitbucket:|gist:|https?:)/i;
 /** `user/repo` or `user/repo#sha`, the informal GitHub form. */
@@ -149820,7 +149820,7 @@ function addedDependencies(files, edits) {
 		}
 	}
 	for (const edit of edits) {
-		if (edit.deleted || !NPM_LOCK.test(edit.path)) continue;
+		if (edit.deleted || !NPM_LOCK$1.test(edit.path)) continue;
 		const was = lockfileDirectDependencies(files[edit.path]);
 		const now = lockfileDirectDependencies(edit.newText);
 		if (now.size === 0) continue;
@@ -155937,6 +155937,7 @@ const CI_FILE = /^(?:\.github\/workflows\/[^/]+\.ya?ml|\.github\/actions\/.+|\.g
 const LOCKFILE$1 = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/;
 const TSCONFIG = /(^|\/)[jt]sconfig(\.[\w-]+)?\.json$/;
 const PACKAGE = /(^|\/)package\.json$/;
+const NPM_LOCK = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/;
 const DEP_FIELDS = [
 	"dependencies",
 	"devDependencies",
@@ -156172,6 +156173,40 @@ function projectChecksEdited(before, after) {
 	});
 	return out;
 }
+/**
+* The new version, when an npm lockfile's only change is the project's own version: the top-level "version"
+* and the root package's, which `npm version` rewrites on every release. Null when anything else moved, the
+* file is new, or it does not parse.
+*/
+function lockVersionBump(before, after) {
+	if (before === void 0) return null;
+	try {
+		const was = JSON.parse(before);
+		const now = JSON.parse(after);
+		if (typeof now.version !== "string") return null;
+		const rest = (lock) => {
+			const copy = structuredClone(lock);
+			delete copy.version;
+			if (copy.packages?.[""]) delete copy.packages[""].version;
+			return JSON.stringify(copy);
+		};
+		return rest(was) === rest(now) ? now.version : null;
+	} catch {
+		return null;
+	}
+}
+/** The "version" a package.json has after the change, or null when there is none to read. */
+function versionAfter(path, files, edits) {
+	const edited = edits.find((edit) => edit.path === path && !edit.deleted);
+	const text = edited ? edited.newText : files[path];
+	if (text === void 0) return null;
+	try {
+		const version = JSON.parse(text).version;
+		return typeof version === "string" ? version : null;
+	} catch {
+		return null;
+	}
+}
 /** Everything worth saying about a change, red first, in the order of the files. */
 function safetyFindings(files, edits) {
 	const out = [];
@@ -156192,7 +156227,11 @@ function safetyFindings(files, edits) {
 			depsMoved ||= pkg.deps;
 		}
 		if (edit.path === PROJECT_CHECKS) out.push(...projectChecksEdited(before, after));
-		if (LOCKFILE$1.test(edit.path)) lockfiles.push(edit.path);
+		if (LOCKFILE$1.test(edit.path)) {
+			const bump = NPM_LOCK.test(edit.path) ? lockVersionBump(before, after) : null;
+			const pkg = edit.path.replace(/[^/]*$/, "package.json");
+			if (!(bump !== null && versionAfter(pkg, files, edits) === bump)) lockfiles.push(edit.path);
+		}
 		if (CI_FILE.test(edit.path)) ci.push(edit.path);
 	}
 	for (const edit of edits) if (edit.deleted && CI_FILE.test(edit.path)) ci.push(edit.path);
