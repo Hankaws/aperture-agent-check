@@ -159364,6 +159364,17 @@ function packageScope(cwd, rev) {
 	}
 	return null;
 }
+// src/lib/github/diff-link.ts
+/**
+* Where a file's change is on a pull request's Files tab: GitHub names each file's place by the
+* SHA-256 of its path (`#diff-<hex>`; checked against a real pull request's page). Node only, for
+* the hash: /check makes these on the server, Agent Check in its action.
+*/
+function pullFileLink(pull, path) {
+	const server = (pull.server || "https://github.com").replace(/\/+$/, "");
+	const anchor = (0, node_crypto.createHash)("sha256").update(path).digest("hex");
+	return `${server}/${pull.repo}/pull/${pull.number}/files#diff-${anchor}`;
+}
 // src/lib/github/change-map.ts
 const RANK = {
 	pass: 0,
@@ -159427,7 +159438,8 @@ const md = (text) => text.replace(/([\\`*_[\]<>|])/g, "\\$1");
 * The picture as Markdown, for Agent Check's comment: a folded section, open when a file is red or
 * worth a look, one line per folder, each file with a mark and what it gained and lost.
 */
-function changeMapMarkdown(map, max = 40) {
+/** `link` gives each file its change on the pull request (`pullFileLink`); without it, names are plain. */
+function changeMapMarkdown(map, max = 40, link) {
 	const files = map.flatMap((folder) => folder.files);
 	if (files.length === 0) return "";
 	const red = files.filter((f) => f.status === "fail").length;
@@ -159449,7 +159461,8 @@ function changeMapMarkdown(map, max = 40) {
 				...file.added > 0 ? [`+${file.added}`] : [],
 				...file.removed > 0 ? [`−${file.removed}`] : []
 			];
-			return `${MARK$1[file.status]}${md(file.name)}${counts.length > 0 ? ` (${counts.join(" ")})` : ""}`;
+			const name = link ? `[${md(file.name)}](${link(file.path)})` : md(file.name);
+			return `${MARK$1[file.status]}${name}${counts.length > 0 ? ` (${counts.join(" ")})` : ""}`;
 		});
 		lines.push(`- **${folder.dir ? md(`${folder.dir}/`) : "./"}** ${items.join(" · ")}`);
 	}
@@ -159590,7 +159603,7 @@ function commentMarkdown(rows, meta, pull, runUrl) {
 		"|---|---|---|"
 	];
 	for (const row of shownRows(rows)) lines.push(`| ${MARK[row.status] ?? "?"} | ${cell(row.label)} | ${cell(row.detail.slice(0, 300))} |`);
-	const picture = changeMapMarkdown(changeMap(meta.files ?? [], shownRows(rows)));
+	const picture = changeMapMarkdown(changeMap(meta.files ?? [], shownRows(rows)), 40, (path) => pullFileLink(pull, path));
 	if (picture) lines.push("", picture);
 	lines.push("", [`[See this result](${checkLink(pull)})`, runUrl ? `[Everything it found](${runUrl})` : null].filter(Boolean).join(" · "));
 	return `${lines.join("\n")}\n`;
@@ -159609,7 +159622,7 @@ function summaryMarkdown(rows, meta, pull = null) {
 	for (const row of shownRows(rows)) lines.push(`| ${MARK[row.status] ?? "?"} | ${cell(row.label)} | ${cell(row.detail)} |`);
 	const red = shownRows(rows).filter((row) => row.status === "fail" && row.evidence);
 	for (const row of red) lines.push("", `<details><summary>${cell(row.label)}: everything it found</summary>`, "", "```", row.evidence.slice(0, 2e4), "```", "", "</details>");
-	const picture = changeMapMarkdown(changeMap(meta.files ?? [], shownRows(rows)));
+	const picture = changeMapMarkdown(changeMap(meta.files ?? [], shownRows(rows)), 40, pull ? (path) => pullFileLink(pull, path) : void 0);
 	if (picture) lines.push("", picture);
 	const scoped = scopeNote(meta);
 	if (scoped) lines.push("", scoped);
@@ -160676,7 +160689,11 @@ async function main(argv, env) {
 		}));
 		for (const line of workflowCommands(annotations)) console.log(line);
 	}
-	const pull = env.GITHUB_ACTIONS ? pullFromEvent(env.GITHUB_EVENT_PATH, env.GITHUB_REPOSITORY) : null;
+	const found = env.GITHUB_ACTIONS ? pullFromEvent(env.GITHUB_EVENT_PATH, env.GITHUB_REPOSITORY) : null;
+	const pull = found && env.GITHUB_SERVER_URL ? {
+		...found,
+		server: env.GITHUB_SERVER_URL
+	} : found;
 	if (env.GITHUB_STEP_SUMMARY) {
 		const summary = result.rows.length > 0 ? summaryMarkdown(result.rows, result.meta, pull) : `### Aperture Agent Check\n\n${result.text.replace(/^Aperture Agent Check: /, "")}\n`;
 		(0, node_fs.appendFileSync)(env.GITHUB_STEP_SUMMARY, summary);
