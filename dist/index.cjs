@@ -4981,16 +4981,18 @@ function yarnReach(lock, pkg, declared, yarnrc = "") {
 		manager: "Yarn"
 	} : null;
 }
+// src/lib/path-parts.ts
+/** The folder part of a slash-separated path: "a/b/c.ts" → "a/b", and "c.ts" or "/c.ts" → "". */
+function dirname$2(path) {
+	const i = path.lastIndexOf("/");
+	return i <= 0 ? "" : path.slice(0, i);
+}
 // src/lib/workspace/made-files.ts
 /**
 * Files a build or a setup step makes, so a fresh checkout does not have them: what a
 * `.gitignore` leaves out, and what is in a build's or a code generator's output folder. An import
 * of one that is not there proves nothing, so Imports and Types both say so instead of going red.
 */
-function dirOf$2(path) {
-	const cut = path.lastIndexOf("/");
-	return cut === -1 ? "" : path.slice(0, cut);
-}
 /**
 * A path in a build's output folder (`dist/`, `build/`, `out/`) or a code
 * generator's (`__generated__/client/` from Prisma): made by a build step and
@@ -5032,7 +5034,7 @@ function gitignoredBy(path, files) {
 	for (const [file, text] of Object.entries(files)) {
 		if (file !== ".gitignore" && !file.endsWith("/.gitignore")) continue;
 		if (file.includes("node_modules/")) continue;
-		const dir = dirOf$2(file);
+		const dir = dirname$2(file);
 		if (dir && !path.startsWith(`${dir}/`)) continue;
 		const rel = dir ? path.slice(dir.length + 1) : path;
 		let hit = null;
@@ -5304,10 +5306,6 @@ function readExports(path, text) {
 		unknown: unknownShape
 	};
 }
-function dirOf$1(path) {
-	const cut = path.lastIndexOf("/");
-	return cut === -1 ? "" : path.slice(0, cut);
-}
 /** Join and flatten `.`/`..` without touching the host filesystem. */
 /** Whether `rel`, taken from the folder `base`, climbs above the project's root. */
 function escapesRoot(base, rel) {
@@ -5336,7 +5334,7 @@ const NO_RESOLVE = {
 const tsconfigMemo = /* @__PURE__ */ new Map();
 /** The `tsconfig.json` nearest `fromPath`, walking up to the project's root: the one TypeScript uses for it. */
 function nearestTsconfig(files, fromPath) {
-	for (let dir = fromPath ? dirOf$1(fromPath) : "";; dir = dirOf$1(dir)) {
+	for (let dir = fromPath ? dirname$2(fromPath) : "";; dir = dirname$2(dir)) {
 		const path = dir ? `${dir}/tsconfig.json` : "tsconfig.json";
 		if (files[path] !== void 0) return path;
 		if (!dir) return null;
@@ -5368,7 +5366,7 @@ function tsconfigChain(files, path) {
 		const parents = typeof json.extends === "string" ? [json.extends] : Array.isArray(json.extends) ? json.extends : [];
 		for (const parent of [...parents].reverse()) {
 			if (typeof parent !== "string" || !parent.startsWith(".")) continue;
-			const target = joinPath(dirOf$1(at), parent);
+			const target = joinPath(dirname$2(at), parent);
 			visit(target.endsWith(".json") ? target : `${target}.json`, depth + 1);
 		}
 	};
@@ -5380,8 +5378,8 @@ function readTsconfig(files, path) {
 	if (chain.length === 0) return NO_RESOLVE;
 	const withPaths = chain.find((entry) => entry.json.compilerOptions?.paths !== void 0);
 	const withBase = chain.find((entry) => typeof entry.json.compilerOptions?.baseUrl === "string");
-	const baseDir = withBase ? joinPath(dirOf$1(withBase.path), withBase.json.compilerOptions.baseUrl) : null;
-	const base = baseDir ?? (withPaths ? dirOf$1(withPaths.path) : "");
+	const baseDir = withBase ? joinPath(dirname$2(withBase.path), withBase.json.compilerOptions.baseUrl) : null;
+	const base = baseDir ?? (withPaths ? dirname$2(withPaths.path) : "");
 	const aliases = [];
 	const exact = [];
 	for (const [pattern, targets] of Object.entries(withPaths?.json.compilerOptions?.paths ?? {})) {
@@ -5443,8 +5441,8 @@ function resolveSpecifier(fromPath, rawSpec, files) {
 	const spec = rawSpec.split("?")[0];
 	if (!spec) return { kind: "unknown" };
 	if (spec.startsWith(".")) {
-		if (escapesRoot(dirOf$1(fromPath), spec)) return { kind: "unknown" };
-		const target = joinPath(dirOf$1(fromPath), spec);
+		if (escapesRoot(dirname$2(fromPath), spec)) return { kind: "unknown" };
+		const target = joinPath(dirname$2(fromPath), spec);
 		const hit = resolveInWorkspace(target, files);
 		return hit ? {
 			kind: "file",
@@ -8756,7 +8754,6 @@ function pathsToCheck(after, changed) {
 	return [...targets, ...importers];
 }
 // src/lib/workspace/tsconfig-for.ts
-const dirOf = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 const join$7 = (dir, rel) => normalize$1(dir ? `${dir}/${rel}` : rel);
 /** `a/./b/../c` → `a/c`, without a leading `./` or `/`. */
 function normalize$1(path) {
@@ -8794,7 +8791,7 @@ function patternRegex(pattern) {
 }
 /** Whether the config at `configPath` takes in `path`, by its `files`, `include` and `exclude`. */
 function configIncludes(config, configPath, path) {
-	const dir = dirOf(configPath);
+	const dir = dirname$2(configPath);
 	if (dir && !path.startsWith(`${dir}/`)) return false;
 	const rel = dir ? path.slice(dir.length + 1) : path;
 	const listed = strings(config.files);
@@ -8815,7 +8812,7 @@ function isSolution(config) {
 }
 /** The configs a solution config points at, as project paths. */
 function referenced(files, config, configPath) {
-	const dir = dirOf(configPath);
+	const dir = dirname$2(configPath);
 	const out = [];
 	for (const ref of Array.isArray(config.references) ? config.references : []) {
 		const target = ref?.path;
@@ -8832,13 +8829,13 @@ function referenced(files, config, configPath) {
 * itself, as before.
 */
 function configFor(ts, files, path) {
-	let dir = dirOf(path);
+	let dir = dirname$2(path);
 	for (;;) {
 		const candidate = dir ? `${dir}/tsconfig.json` : "tsconfig.json";
 		const config = files[candidate] !== void 0 ? readConfig(ts, files, candidate) : null;
 		if (config) return resolveSolution(ts, files, candidate, config, path, 0);
 		if (!dir) return null;
-		dir = dirOf(dir);
+		dir = dirname$2(dir);
 	}
 }
 function resolveSolution(ts, files, configPath, config, path, depth) {
