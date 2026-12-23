@@ -5236,7 +5236,8 @@ function readImports(path, text) {
 			if (node.name !== "ImportDeclaration" && node.name !== "DynamicImport" && node.name !== "ExportDeclaration") return;
 			const decl = text.slice(node.from, node.to);
 			if (node.name === "ExportDeclaration") {
-				const reexport = /^export\s+(?:type\s+)?(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s*(['"])([^'"]+)\1/.exec(decl);
+				const typeStar = /^export\s+type\s*\*/.test(decl);
+				const reexport = /^export\s+(?:type\s*(?=[*{]))?(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s*(['"])([^'"]+)\1/.exec(typeStar ? text.slice(node.from, node.from + 500) : decl);
 				if (!reexport?.[2]) return;
 				const group = /^export\s+(?:type\s+)?(\{[^}]*\})/.exec(decl);
 				refs.push({
@@ -5273,7 +5274,7 @@ function readExports(path, text) {
 		names,
 		unknown: true
 	};
-	const unknownShape = /export\s+\*/.test(text) || /export\s+(?:const|let|var)\s*\{/.test(text);
+	const unknownShape = /export\s+(?:type\s*)?\*/.test(text) || /export\s+(?:const|let|var)\s*\{/.test(text);
 	let tree;
 	try {
 		tree = jsParserFor(path).parse(text);
