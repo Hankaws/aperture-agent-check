@@ -4629,6 +4629,53 @@ const parser = LRParser.deserialize({
 	],
 	tokenPrec: 15201
 });
+// src/lib/security/time-limit.ts
+function stretch(ms) {
+	return { until: performance.now() + ms };
+}
+function timeLeft(time) {
+	return time.until - performance.now();
+}
+let stops = 0;
+/**
+* How often work was stopped halfway so far. What it was writing to may be half done, so whoever
+* keeps something from one piece of work to the next can tell by this when to look at it.
+*/
+function stopCount() {
+	return stops;
+}
+let inNode;
+function nodeLimit() {
+	const vm = globalThis.process?.getBuiltinModule?.("node:vm");
+	if (!vm) return null;
+	const room = vm.createContext(Object.create(null));
+	const script = new vm.Script("run()");
+	return (run, ms) => {
+		room.run = run;
+		try {
+			return { value: script.runInContext(room, { timeout: Math.ceil(ms) }) };
+		} catch (error) {
+			if (error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+			stops += 1;
+			return null;
+		} finally {
+			room.run = null;
+		}
+	};
+}
+/**
+* What `run` gives, or null when that took longer than there was time. `run` must not wait for
+* anything. One limit can stand inside another: the one that ends first counts.
+*/
+function within(time, run) {
+	const ms = timeLeft(time);
+	if (ms <= 0) return null;
+	if (inNode === void 0) inNode = nodeLimit();
+	if (!inNode) return { value: run() };
+	const done = inNode(run, ms);
+	if (!done) time.until = Math.min(time.until, performance.now());
+	return done;
+}
 // src/lib/parser/lezer.ts
 /**
 * The JavaScript/TypeScript parser, configured per file extension.
@@ -4652,6 +4699,43 @@ function jsParserFor(path) {
 		parsers.set(dialect, cached);
 	}
 	return cached;
+}
+/** How long the parser may take over one file: the largest that is parsed takes it a tenth of this. */
+const PARSE_MS$1 = 2e3;
+/** Trees read lately, by dialect and text: the checks of one change ask for the same file several times. */
+const trees = /* @__PURE__ */ new Map();
+const KEPT_CHARS = 5e6;
+let kept = 0;
+/** `text` parsed; `whole` is false where the time was over before the text, and the tree ends there. */
+function parseScript(path, text, time = stretch(PARSE_MS$1)) {
+	const key = `${dialectFor(path)}\n${text}`;
+	const known = trees.get(key);
+	if (known) return {
+		tree: known,
+		whole: true
+	};
+	const parse = jsParserFor(path).startParse(text);
+	for (let step = 1;; step += 1) {
+		const whole = parse.stoppedAt === null;
+		const tree = parse.advance();
+		if (tree) {
+			if (whole) keep(key, tree);
+			return {
+				tree,
+				whole
+			};
+		}
+		if (whole && step % 16 === 0 && timeLeft(time) <= 0) parse.stopAt(parse.parsedPos);
+	}
+}
+function keep(key, tree) {
+	trees.set(key, tree);
+	kept += key.length;
+	for (const oldest of trees.keys()) {
+		if (kept <= KEPT_CHARS) break;
+		trees.delete(oldest);
+		kept -= oldest.length;
+	}
 }
 // src/lib/workspace/syntax-check.ts
 /**
@@ -4694,10 +4778,12 @@ function lineAt$1(starts, pos) {
 	return lo + 1;
 }
 const TS_EXT$1 = /\.(m|c)?tsx?$/i;
+/** White space within a line, for after a `^`: the empty lines before it are then not read again. */
+const INDENT = String.raw`[^\S\r\n\u2028\u2029]*`;
 /** `declare module "x" {`: an ambient module named by a string, with a body. */
-const STRING_MODULE = /^(\s*(?:export\s+)?(?:declare\s+)?module\s+)((["'])[^"'\n]*\3)(?=\s*\{)/gm;
+const STRING_MODULE = new RegExp(String.raw`^(${INDENT}(?:export\s+)?(?:declare\s+)?module\s+)((["'])[^"'\n]*\3)(?=\s*\{)`, "gm");
 /** `declare module "*.svg";`: the same without one. */
-const BARE_STRING_MODULE = /^(\s*(?:export\s+)?declare\s+module\s+)((["'])[^"'\n]*\3)(?=\s*;|[ \t]*$)/gm;
+const BARE_STRING_MODULE = new RegExp(String.raw`^(${INDENT}(?:export\s+)?declare\s+module\s+)((["'])[^"'\n]*\3)(?=\s*;|[ \t]*$)`, "gm");
 /** `typeof import("./main")`: a module's type, in a type position. */
 const TYPEOF_IMPORT = /\b(typeof\s+)(import\s*\(\s*(["'])[^"'\n]*\3\s*\))/g;
 /** `(x): x is T =>`: a type predicate as a return type (Lezer reads it only on a `function`). */
@@ -4726,35 +4812,64 @@ function withIdentifierNames(text) {
 */
 function isEmptyJsxExpression(text, node) {
 	const escape = node.parent;
-	if (escape?.name !== "JSXEscape") return null;
-	return text.slice(escape.from + 1, node.from).replace(/\/\*[\s\S]*?\*\//g, "").trim() === "" && /^\s*\}/.test(text.slice(node.from)) ? escape : null;
+	if (escape?.name !== "JSXEscape" || !/^\s*\}/.test(text.slice(node.from))) return null;
+	return onlyComments(text.slice(escape.from + 1, node.from)) ? escape : null;
 }
-/** At most this many empty JSX expressions are filled in, each with a parse. */
-const MAX_EMPTY_JSX = 200;
+/** Whether there is nothing but white space and whole block comments in `text`. */
+function onlyComments(text) {
+	let at = 0;
+	for (;;) {
+		const next = text.slice(at).search(/\S/);
+		if (next < 0) return true;
+		const end = text.startsWith("/*", at + next) ? text.indexOf("*/", at + next + 2) : -1;
+		if (end < 0) return false;
+		at = end + 2;
+	}
+}
+/** Parsing again to fill empty JSX expressions stops after this many times, or this much text. */
+const MAX_FILLS = 200;
+const MAX_FILL_CHARS = 4e6;
+/** Until this much text was read, one is filled at a time. */
+const SINGLY_CHARS = 5e5;
 /**
 * Parses `text`, filling each empty JSX expression with a `0` right after
 * its opening brace (found in the tree, so never an object literal) and
 * parsing again. No line break is added, so every line keeps its number.
+*
+* What the parser makes of the rest can depend on one, so they are filled one at a time. In a long
+* file, or one with many, that would take too long: there, where the parser left the braces at the
+* error and read on as if they had held an expression, the empty ones after it are filled as well.
+* `filled` is false where that came to no end: there may be empty ones left.
 */
 function parseFillingEmptyJsx(path, text) {
-	const parser = jsParserFor(path);
+	const time = stretch(PARSE_MS$1);
+	const rounds = Math.min(MAX_FILLS, MAX_FILL_CHARS / text.length);
 	let source = text;
 	for (let round = 0;; round += 1) {
-		const tree = parser.parse(source);
-		if (round >= MAX_EMPTY_JSX) return {
+		const { tree, whole } = parseScript(path, source, time);
+		if (round >= rounds || !whole) return {
 			tree,
-			text: source
+			whole,
+			text: source,
+			filled: false
 		};
-		let escape = null;
+		let next = "";
+		let at = 0;
 		const cursor = tree.cursor();
-		do
-			if (cursor.type.isError) escape = isEmptyJsxExpression(source, cursor.node);
-		while (!escape && cursor.next());
-		if (!escape) return {
+		do {
+			const escape = cursor.type.isError ? isEmptyJsxExpression(source, cursor.node) : null;
+			if (!escape || escape.from < at) continue;
+			next += `${source.slice(at, escape.from + 1)}0`;
+			at = escape.from + 1;
+			if (escape.to !== cursor.from || (round + 1) * text.length < SINGLY_CHARS) break;
+		} while (cursor.next());
+		if (at === 0) return {
 			tree,
-			text: source
+			whole,
+			text: source,
+			filled: true
 		};
-		source = `${source.slice(0, escape.from + 1)}0${source.slice(escape.from + 1)}`;
+		source = next + source.slice(at);
 	}
 }
 /**
@@ -4763,36 +4878,50 @@ function parseFillingEmptyJsx(path, text) {
 * Lezer recovers and carries on, so a single mistake often yields a run of
 * adjacent error nodes; reporting each one would bury the real cause.
 *
-* Lezer does not know all of TypeScript. When it finds errors and `confirm`
-* is given (TypeScript's own parser, see ts-parse.ts), that has the last
-* word: its errors, or none, unless it has no opinion on the file.
+* Lezer does not know all of TypeScript. When it finds errors, or did not get
+* to the end of a file with many empty JSX expressions, and `confirm` is given
+* (TypeScript's own parser, see ts-parse.ts), that has the last word: its
+* errors, or none, unless it has no opinion on the file.
 */
 function scriptIssues(path, text, confirm) {
-	const found = lezerIssues(path, text);
-	if (found.length === 0 || !confirm) return found;
+	const { found, sure } = lezerIssues(path, text);
+	if (!confirm || found.length === 0 && sure) return found;
 	return confirm(path, text) ?? found;
 }
 function lezerIssues(path, text) {
-	if (!text.trim()) return [];
-	if (text.length > MAX_PARSE_CHARS$2) return [];
+	const none = {
+		found: [],
+		sure: true
+	};
+	if (!text.trim()) return none;
+	if (text.length > MAX_PARSE_CHARS$2) return none;
 	let parsed;
 	try {
 		parsed = parseFillingEmptyJsx(path, TS_EXT$1.test(path) ? withIdentifierNames(text) : text);
 	} catch (error) {
-		return [error instanceof Error ? error.message.slice(0, 160) : "parse error"];
+		return {
+			found: [error instanceof Error ? error.message.slice(0, 160) : "parse error"],
+			sure: true
+		};
 	}
-	const { tree } = parsed;
+	const { tree, whole, filled } = parsed;
 	const starts = lineStarts$1(parsed.text);
 	const lines = /* @__PURE__ */ new Set();
+	let sure = true;
 	const cursor = tree.cursor();
-	do
-		if (cursor.type.isError) lines.add(lineAt$1(starts, cursor.from));
-	while (cursor.next());
-	if (lines.size === 0) return [];
+	do {
+		if (!cursor.type.isError) continue;
+		sure = filled || !isEmptyJsxExpression(parsed.text, cursor.node);
+		if (!sure) break;
+		if (whole || cursor.from < tree.length) lines.add(lineAt$1(starts, cursor.from));
+	} while (cursor.next());
 	const sorted = [...lines].sort((a, b) => a - b);
-	const shown = sorted.slice(0, MAX_ISSUES$3).map((line) => `parse error at line ${line}`);
-	if (sorted.length > MAX_ISSUES$3) shown.push(`+${sorted.length - MAX_ISSUES$3} more parse errors`);
-	return shown;
+	const found = sorted.slice(0, MAX_ISSUES$3).map((line) => `parse error at line ${line}`);
+	if (sorted.length > MAX_ISSUES$3) found.push(`+${sorted.length - MAX_ISSUES$3} more parse errors`);
+	return {
+		found,
+		sure
+	};
 }
 /**
 * Strip comments and trailing commas, leaving string contents untouched.
@@ -4853,6 +4982,16 @@ function jsonIssues(text) {
 	}
 }
 // src/lib/workspace/lockfiles.ts
+/**
+* What pnpm's and Yarn's lockfiles say about a package the project imports without declaring:
+* which declared package depends on it, and whether that install puts it where the import looks.
+*
+* npm and Yarn 1 hoist a dependency's dependencies to the top `node_modules`, so such an import
+* runs, until a release drops it. pnpm keeps each package's dependencies to that package, and
+* Yarn's Plug'n'Play lets only a package's dependents reach it, so there it fails unless the
+* project's settings hoist. Read line by line: the lockfiles are YAML (pnpm, Yarn 2 and later) or
+* Yarn 1's own format, and only the dependency lists matter here.
+*/
 const unquote$1 = (text) => text.trim().replace(/^['"]|['"]$/g, "");
 /** A package's name from a lockfile key such as `@expo/vector-icons@14.0.2(react@18)` or `/expo@51.0.28`. */
 function nameOf(key) {
@@ -4916,21 +5055,21 @@ function dependentOf(found, pkg, declared) {
 	const byName = /* @__PURE__ */ new Map();
 	for (const [key, lines] of found) {
 		const name = nameOf(key);
-		byName.set(name, [...byName.get(name) ?? [], lines]);
+		byName.set(name, (byName.get(name) ?? /* @__PURE__ */ new Set()).add(lines));
 	}
 	for (const name of declared) {
 		if (name === pkg) continue;
-		if ((byName.get(name) ?? []).some((lines) => dependenciesIn(lines).has(pkg))) return name;
+		if ([...byName.get(name) ?? []].some((lines) => dependenciesIn(lines).has(pkg))) return name;
 	}
 	return null;
 }
+const HOIST_ALL = [new RegExp(String.raw`^${INDENT}(node-linker\s*=\s*hoisted|nodeLinker:\s*['"]?hoisted)`, "m"), new RegExp(String.raw`^${INDENT}(shamefully-hoist\s*=\s*true|shamefullyHoist:\s*true)`, "m")];
+const HOIST_SOME = new RegExp(`^${INDENT}(public-hoist-pattern|publicHoistPattern)`, "m");
 /** pnpm's settings that hoist everything to the top, in `.npmrc` or `pnpm-workspace.yaml`. */
 function pnpmHoists(npmrc, workspace) {
 	const settings = `${npmrc}\n${workspace}`;
-	if (/^\s*(node-linker\s*=\s*hoisted|nodeLinker:\s*['"]?hoisted)/m.test(settings)) return "all";
-	if (/^\s*(shamefully-hoist\s*=\s*true|shamefullyHoist:\s*true)/m.test(settings)) return "all";
-	if (/^\s*(public-hoist-pattern|publicHoistPattern)/m.test(settings)) return "some";
-	return "none";
+	if (HOIST_ALL.some((pattern) => pattern.test(settings))) return "all";
+	return HOIST_SOME.test(settings) ? "some" : "none";
 }
 /**
 * The reach of `pkg`, undeclared, by a pnpm lockfile (`pnpm-lock.yaml` text, with the `.npmrc` and
@@ -4952,6 +5091,11 @@ function pnpmReach(lock, pkg, declared, npmrc = "", workspace = "") {
 		manager: "pnpm"
 	};
 }
+const YARN_LINKER = new RegExp(String.raw`^${INDENT}nodeLinker:\s*['"]?([\w-]+)`, "m");
+/** The version a block of a `yarn.lock` gives its package. */
+function versionIn(lines) {
+	return lines.map((line) => /^\s*version:?\s+['"]?([^'"\s]+)/.exec(line)?.[1]).find(Boolean);
+}
 /**
 * The reach of `pkg`, undeclared, by a `yarn.lock` (with the `.yarnrc.yml` beside it). Yarn 1, or
 * a later Yarn set to `nodeLinker: node-modules`, hoists a package with one version in the lockfile
@@ -4964,22 +5108,158 @@ function yarnReach(lock, pkg, declared, yarnrc = "") {
 	const through = dependentOf(found, pkg, declared);
 	if (!through) return null;
 	const berry = /^__metadata:/m.test(lock);
-	if ((/^\s*nodeLinker:\s*['"]?([\w-]+)/m.exec(yarnrc)?.[1] ?? (berry ? "pnp" : "node-modules")) !== "node-modules") return {
+	if ((YARN_LINKER.exec(yarnrc)?.[1] ?? (berry ? "pnp" : "node-modules")) !== "node-modules") return {
 		kind: "kept-out",
 		through,
 		manager: "Yarn"
 	};
+	const read = /* @__PURE__ */ new Map();
 	const versions = /* @__PURE__ */ new Set();
 	for (const [key, lines] of found) {
 		if (nameOf(key) !== pkg) continue;
-		const version = lines.map((line) => /^\s*version:?\s+['"]?([^'"\s]+)/.exec(line)?.[1]).find(Boolean);
-		versions.add(version ?? key);
+		if (!read.has(lines)) read.set(lines, versionIn(lines));
+		versions.add(read.get(lines) ?? key);
 	}
 	return versions.size === 1 ? {
 		kind: "runs",
 		through,
 		manager: "Yarn"
 	} : null;
+}
+const notSlash = (char) => char !== "/";
+function word(text) {
+	return (at, path) => {
+		const next = new Uint8Array(at.length);
+		for (let i = 0; i + text.length < at.length; i++) if (at[i] && path.startsWith(text, i)) next[i + text.length] = 1;
+		return next;
+	};
+}
+function one(takes) {
+	return (at, path) => {
+		const next = new Uint8Array(at.length);
+		for (let i = 0; i < path.length; i++) if (at[i] && takes(path[i])) next[i + 1] = 1;
+		return next;
+	};
+}
+/** Any number of characters, none included. */
+function many(takes) {
+	return (at, path) => {
+		const next = at.slice();
+		for (let i = 0; i < path.length; i++) if (next[i] && takes(path[i])) next[i + 1] = 1;
+		return next;
+	};
+}
+/** Any number of folders, each with its slash, none included. */
+const folders = (at, path) => {
+	const next = at.slice();
+	let inside = false;
+	for (let i = 0; i < path.length; i++) {
+		inside ||= at[i] === 1;
+		if (inside && path[i] === "/") next[i + 1] = 1;
+	}
+	return next;
+};
+function walk(steps, at, path) {
+	let places = at;
+	for (const step of steps) {
+		if (!places.includes(1)) break;
+		places = step(places, path);
+	}
+	return places;
+}
+function either(choices) {
+	return (at, path) => {
+		const next = new Uint8Array(at.length);
+		for (const steps of choices) {
+			const reached = walk(steps, at, path);
+			for (let i = 0; i < next.length; i++) if (reached[i]) next[i] = 1;
+		}
+		return next;
+	};
+}
+/** `step` again and again, from each place once. `none`: not at all is fine too. */
+function repeated(step, none) {
+	return (at, path) => {
+		const out = none ? at.slice() : new Uint8Array(at.length);
+		let from = at;
+		while (from.includes(1)) {
+			const reached = step(from, path);
+			from = new Uint8Array(at.length);
+			for (let i = 0; i < out.length; i++) if (reached[i] && !out[i]) {
+				out[i] = 1;
+				from[i] = 1;
+			}
+		}
+		return out;
+	};
+}
+/** What stands between `[` and `]`: characters and ranges, or with `!` or `^` first all others. */
+function oneOf(set) {
+	const not = /^[!^]/.test(set);
+	const body = not ? set.slice(1) : set;
+	const ranges = [];
+	for (let i = 0; i < body.length; i++) {
+		const range = body[i + 1] === "-" && i + 2 < body.length;
+		ranges.push([body[i], range ? body[i + 2] : body[i]]);
+		if (range) i += 2;
+	}
+	return (char) => ranges.some(([from, to]) => char >= from && char <= to) !== not;
+}
+function read(glob, options) {
+	const steps = [];
+	let text = "";
+	const add = (step) => {
+		if (text) steps.push(word(text));
+		text = "";
+		steps.push(step);
+	};
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i];
+		const next = glob[i + 1];
+		if (options.extended && next === "(" && "?+*@".includes(c)) {
+			const end = glob.indexOf(")", i);
+			if (end !== -1) {
+				const step = either(glob.slice(i + 2, end).split("|").map((part) => read(part, options)));
+				if (c === "@") add(step);
+				else if (c === "?") add(either([[], [step]]));
+				else add(repeated(step, c === "*"));
+				i = end;
+				continue;
+			}
+		}
+		if (c === "*" && next === "*") {
+			const slash = options.noFolder && glob[i + 2] === "/";
+			add(slash ? folders : many(() => true));
+			i += slash ? 2 : 1;
+		} else if (c === "*") add(many(notSlash));
+		else if (c === "?") add(one(notSlash));
+		else if (c === "[" && options.extended && glob.includes("]", i)) {
+			const end = glob.indexOf("]", i);
+			add(one(oneOf(glob.slice(i + 1, end))));
+			i = end;
+		} else if (c === "{" && options.braces && glob.includes("}", i)) {
+			const end = glob.indexOf("}", i);
+			add(either(glob.slice(i + 1, end).split(",").map((part) => read(part, options))));
+			i = end;
+		} else text += c;
+	}
+	if (text) steps.push(word(text));
+	return steps;
+}
+/** Where in a path the glob can end when it starts at the path's start: 1 at each such place. */
+function globEnds(glob, options = {}) {
+	if (glob.length > 4e3) return (path) => new Uint8Array(path.length + 1);
+	const steps = read(glob, options);
+	return (path) => {
+		const start = new Uint8Array(path.length + 1);
+		start[0] = 1;
+		return walk(steps, start, path);
+	};
+}
+/** The glob, ready to say whether it takes a whole path. */
+function readGlob(glob, options = {}) {
+	const ends = globEnds(glob, options);
+	return { test: (path) => ends(path)[path.length] === 1 };
 }
 // src/lib/path-parts.ts
 /** The folder part of a slash-separated path: "a/b/c.ts" → "a/b", and "c.ts" or "/c.ts" → "". */
@@ -5001,28 +5281,63 @@ function dirname$2(path) {
 function builtOutput(path) {
 	return /(^|\/)(dist|build|out|__generated__|generated)\//.test(path);
 }
-/** One `.gitignore` pattern as a regular expression over a name or a path. */
-function ignoreRegex(glob) {
-	let source = "";
-	for (let i = 0; i < glob.length; i++) {
-		const c = glob[i];
-		if (c === "*" && glob[i + 1] === "*") {
-			source += ".*";
-			i += 1;
-		} else if (c === "*") source += "[^/]*";
-		else if (c === "?") source += "[^/]";
-		else source += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+/** Lines read of one `.gitignore`: real ones stay far below. */
+const MAX_LINES = 2e3;
+/** For all the missing files that one project is asked about: about half a second at the most. */
+const MAX_WORK = 2e8;
+/** Reading one character of a `.gitignore`, next to looking at one of a path. */
+const READ_COST = 100;
+const readings = /* @__PURE__ */ new WeakMap();
+function parseIgnore(raw) {
+	const line = raw.trim();
+	if (!line || line.startsWith("#")) return null;
+	const back = line.startsWith("!");
+	const pattern = (back ? line.slice(1) : line).replace(/\/$/, "");
+	const glob = pattern.replace(/^\//, "");
+	if (!glob) return null;
+	const cost = 1 + [...glob].filter((char) => char === "*" || char === "?").length;
+	if (!pattern.includes("/")) {
+		const name = readGlob(glob);
+		return {
+			line,
+			back,
+			takes: (path) => path.split("/").some((part) => name.test(part)),
+			cost
+		};
 	}
-	return new RegExp(`^${source}$`);
+	const ends = globEnds(glob);
+	const takes = (path) => ends(path).some((end, i) => end === 1 && (i === path.length || path[i] === "/"));
+	return {
+		line,
+		back,
+		takes,
+		cost
+	};
 }
-function ignoreMatches(pattern, rel) {
-	const anchored = pattern.startsWith("/") || pattern.replace(/\/$/, "").includes("/");
-	const glob = pattern.replace(/^\//, "").replace(/\/$/, "");
-	if (!glob) return false;
-	const re = ignoreRegex(glob);
-	const parts = rel.split("/");
-	if (anchored) return parts.some((_, i) => re.test(parts.slice(0, i + 1).join("/")));
-	return parts.some((part) => re.test(part));
+/** What a `.gitignore` says about a path: the line that leaves it out, "" when it is taken back in, or null. */
+function saidOf(text, path, reading) {
+	let file = reading.files.get(text);
+	if (!file) {
+		reading.work -= text.length * READ_COST;
+		if (reading.work < 0) return null;
+		file = {
+			ignores: text.split(/\r?\n/, MAX_LINES).map(parseIgnore).filter((ignore) => ignore !== null),
+			said: /* @__PURE__ */ new Map()
+		};
+		reading.files.set(text, file);
+	}
+	let said = file.said.get(path) ?? null;
+	if (file.said.has(path)) return said;
+	for (const { line, back, takes, cost } of file.ignores) {
+		if (!back && said !== null) continue;
+		reading.work -= cost * path.length;
+		if (reading.work < 0) return null;
+		if (!takes(path)) continue;
+		said = back ? "" : line;
+		if (back) break;
+	}
+	file.said.set(path, said);
+	return said;
 }
 /**
 * The `.gitignore` entry that leaves `path` out of the repository, from a `.gitignore` in its
@@ -5031,21 +5346,18 @@ function ignoreMatches(pattern, rel) {
 * `!` line takes it back in.
 */
 function gitignoredBy(path, files) {
+	let reading = readings.get(files);
+	if (!reading) readings.set(files, reading = {
+		files: /* @__PURE__ */ new Map(),
+		work: MAX_WORK
+	});
 	for (const [file, text] of Object.entries(files)) {
 		if (file !== ".gitignore" && !file.endsWith("/.gitignore")) continue;
 		if (file.includes("node_modules/")) continue;
 		const dir = dirname$2(file);
 		if (dir && !path.startsWith(`${dir}/`)) continue;
-		const rel = dir ? path.slice(dir.length + 1) : path;
-		let hit = null;
-		for (const raw of text.split(/\r?\n/)) {
-			const line = raw.trim();
-			if (!line || line.startsWith("#")) continue;
-			if (line.startsWith("!")) {
-				if (ignoreMatches(line.slice(1), rel)) return null;
-			} else if (!hit && ignoreMatches(line, rel)) hit = line;
-		}
-		if (hit) return hit;
+		const said = saidOf(text, dir ? path.slice(dir.length + 1) : path, reading);
+		if (said !== null) return said || null;
 	}
 	return null;
 }
@@ -5084,26 +5396,34 @@ function gitignoredImport(target, files) {
 * be certain about is silently allowed.
 */
 const MAX_PARSE_CHARS$1 = 4e5;
-/**
-* The last answer per file path, for as long as the file's text is the same
-* string. The editor asks about every unchanged file again on each keystroke;
-* parsing them all again froze it on real projects.
-*/
 const MEMO_MAX = 4e3;
+const MEMO_CHARS = 32e6;
 function memoByText(memo, path, text, read) {
-	const hit = memo.get(path);
+	const { answers } = memo;
+	const hit = answers.get(path);
 	if (hit && hit.text === text) return hit.value;
 	const value = read();
-	memo.delete(path);
-	memo.set(path, {
+	const forget = (key) => {
+		memo.chars -= answers.get(key)?.text.length ?? 0;
+		answers.delete(key);
+	};
+	forget(path);
+	answers.set(path, {
 		text,
 		value
 	});
-	if (memo.size > MEMO_MAX) memo.delete(memo.keys().next().value);
+	memo.chars += text.length;
+	while (answers.size > MEMO_MAX || memo.chars > MEMO_CHARS && answers.size > 1) forget(answers.keys().next().value);
 	return value;
 }
-const importsMemo = /* @__PURE__ */ new Map();
-const exportsMemo = /* @__PURE__ */ new Map();
+const importsMemo = {
+	answers: /* @__PURE__ */ new Map(),
+	chars: 0
+};
+const exportsMemo = {
+	answers: /* @__PURE__ */ new Map(),
+	chars: 0
+};
 const MAX_ISSUES$2 = 4;
 /** Tried in order against a relative specifier, longest-lived conventions first. */
 const EXTENSIONS = [
@@ -5189,12 +5509,6 @@ const NODE_BUILTINS = /* @__PURE__ */ new Set([
 	"worker_threads",
 	"zlib"
 ]);
-function lineNumberAt(text, pos) {
-	let line = 1;
-	const end = Math.min(pos, text.length);
-	for (let i = 0; i < end; i++) if (text[i] === "\n") line += 1;
-	return line;
-}
 function unquote(raw) {
 	return raw.replace(/^['"`]|['"`]$/g, "");
 }
@@ -5205,20 +5519,34 @@ function groupNames(text, side) {
 		return ((side === "left" ? halves[0] : halves[1] ?? halves[0]) ?? "").replace(/\btype\b/g, "").trim();
 	}).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
 }
+/** The first `{` of `text` and all up to the next `}`, or null. */
+function firstGroup(text) {
+	const open = text.indexOf("{");
+	const close = open < 0 ? -1 : text.indexOf("}", open);
+	return close < 0 ? null : text.slice(open, close + 1);
+}
 /** The file's imports. Callers must not change the array: it is shared while the text is unchanged. */
 function collectImports(path, text) {
 	return memoByText(importsMemo, path, text, () => readImports(path, text));
 }
+/** An `import("…")` names its module near its start; what it holds beyond this is not looked at. */
+const MAX_DYNAMIC = 1e3;
 function readImports(path, text) {
 	if (text.length > MAX_PARSE_CHARS$1) return [];
 	let tree;
 	try {
-		tree = jsParserFor(path).parse(text);
+		({tree} = parseScript(path, text));
 	} catch {
 		return [];
 	}
 	const refs = [];
 	let tries = 0;
+	let line = 1;
+	let counted = 0;
+	const lineAt = (at) => {
+		for (; counted < at; counted += 1) if (text[counted] === "\n") line += 1;
+		return line;
+	};
 	tree.iterate({
 		enter(node) {
 			if (node.name === "TryStatement") tries += 1;
@@ -5227,14 +5555,14 @@ function readImports(path, text) {
 				if (call?.[2]) refs.push({
 					spec: call[2],
 					names: [],
-					line: lineNumberAt(text, node.from),
+					line: lineAt(node.from),
 					require: true,
 					...tries > 0 ? { guarded: true } : {}
 				});
 				return;
 			}
 			if (node.name !== "ImportDeclaration" && node.name !== "DynamicImport" && node.name !== "ExportDeclaration") return;
-			const decl = text.slice(node.from, node.to);
+			const decl = text.slice(node.from, node.name === "DynamicImport" ? Math.min(node.to, node.from + MAX_DYNAMIC) : node.to);
 			if (node.name === "ExportDeclaration") {
 				const typeStar = /^export\s+type\s*\*/.test(decl);
 				const reexport = /^export\s+(?:type\s*(?=[*{]))?(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s*(['"])([^'"]+)\1/.exec(typeStar ? text.slice(node.from, node.from + 500) : decl);
@@ -5243,18 +5571,18 @@ function readImports(path, text) {
 				refs.push({
 					spec: unquote(reexport[2]),
 					names: group ? groupNames(group[1], "left") : [],
-					line: lineNumberAt(text, node.from),
+					line: lineAt(node.from),
 					.../^export\s+type\b/.test(decl) ? { typeOnly: true } : {}
 				});
 				return;
 			}
 			const source = /from\s*(['"])([^'"]+)\1/.exec(decl) ?? /\(\s*(['"])([^'"]+)\1/.exec(decl) ?? /^import\s*(['"])([^'"]+)\1/.exec(decl);
 			if (!source?.[2]) return;
-			const group = /\{[^}]*\}/.exec(decl);
+			const group = firstGroup(decl);
 			refs.push({
 				spec: unquote(source[2]),
-				names: group ? groupNames(group[0], "left") : [],
-				line: lineNumberAt(text, node.from),
+				names: group ? groupNames(group, "left") : [],
+				line: lineAt(node.from),
 				...node.name === "ImportDeclaration" && /^import\s+type(?:\s+(?!from\b|,)|\s*(?=[{*]))/.test(decl) ? { typeOnly: true } : {}
 			});
 		},
@@ -5275,15 +5603,16 @@ function readExports(path, text) {
 		unknown: true
 	};
 	const unknownShape = /export\s+(?:type\s*)?\*/.test(text) || /export\s+(?:const|let|var)\s*\{/.test(text);
-	let tree;
+	let parsed;
 	try {
-		tree = jsParserFor(path).parse(text);
+		parsed = parseScript(path, text);
 	} catch {
 		return {
 			names,
 			unknown: true
 		};
 	}
+	const { tree, whole } = parsed;
 	let inExport = 0;
 	let opaque = 0;
 	tree.iterate({
@@ -5292,8 +5621,8 @@ function readExports(path, text) {
 				inExport += 1;
 				const decl = text.slice(node.from, node.to);
 				if (/^export\s+default\b/.test(decl)) names.add("default");
-				const group = /\{[^}]*\}/.exec(decl);
-				if (group) for (const name of groupNames(group[0], "right")) names.add(name);
+				const group = inExport === 1 ? firstGroup(decl) : null;
+				if (group) for (const name of groupNames(group, "right")) names.add(name);
 			}
 			if (inExport > 0 && OPAQUE.has(node.name)) opaque += 1;
 			if (inExport > 0 && opaque === 0 && (node.name === "VariableDefinition" || node.name === "TypeDefinition")) names.add(text.slice(node.from, node.to));
@@ -5303,10 +5632,11 @@ function readExports(path, text) {
 			if (node.name === "ExportDeclaration") inExport -= 1;
 		}
 	});
-	for (const list of text.matchAll(/\bexport\s+(?:type\s+)?(\{[^}]*\})/g)) for (const name of groupNames(list[1], "right")) names.add(name);
+	const closed = text.slice(0, text.lastIndexOf("}") + 1);
+	for (const list of closed.matchAll(/\bexport\s+(?:type\s+)?(\{[^}]*\})/g)) for (const name of groupNames(list[1], "right")) names.add(name);
 	return {
 		names,
-		unknown: unknownShape
+		unknown: unknownShape || !whole
 	};
 }
 /** Join and flatten `.`/`..` without touching the host filesystem. */
@@ -5334,7 +5664,8 @@ const NO_RESOLVE = {
 	exact: [],
 	baseDir: null
 };
-const tsconfigMemo = /* @__PURE__ */ new Map();
+/** By tsconfig, with every file it was read from: it is read again when one of them changed. */
+const tsconfigMemo = /* @__PURE__ */ new WeakMap();
 /** The `tsconfig.json` nearest `fromPath`, walking up to the project's root: the one TypeScript uses for it. */
 function nearestTsconfig(files, fromPath) {
 	for (let dir = fromPath ? dirname$2(fromPath) : "";; dir = dirname$2(dir)) {
@@ -5355,11 +5686,12 @@ function parseTsconfig(raw) {
 * `tsconfig.json` extends `../../tsconfig.base.json`, where its `paths` are. A shared config
 * from a package (`@tsconfig/node20`) is not in the project and is skipped.
 */
-function tsconfigChain(files, path) {
+function tsconfigChain(files, path, read) {
 	const chain = [];
 	const visit = (at, depth) => {
-		if (depth > 5 || chain.some((entry) => entry.path === at)) return;
+		if (depth > 5 || read.has(at)) return;
 		const raw = files[at];
+		read.set(at, raw);
 		const json = raw === void 0 ? null : parseTsconfig(raw);
 		if (!json) return;
 		chain.push({
@@ -5376,8 +5708,8 @@ function tsconfigChain(files, path) {
 	visit(path, 0);
 	return chain;
 }
-function readTsconfig(files, path) {
-	const chain = tsconfigChain(files, path);
+function readTsconfig(files, path, read) {
+	const chain = tsconfigChain(files, path, read);
 	if (chain.length === 0) return NO_RESOLVE;
 	const withPaths = chain.find((entry) => entry.json.compilerOptions?.paths !== void 0);
 	const withBase = chain.find((entry) => typeof entry.json.compilerOptions?.baseUrl === "string");
@@ -5407,8 +5739,17 @@ function readTsconfig(files, path) {
 function tsResolveFor(files, fromPath) {
 	const path = nearestTsconfig(files, fromPath);
 	if (!path) return NO_RESOLVE;
-	const text = tsconfigChain(files, path).map((entry) => files[entry.path]).join("\0");
-	return memoByText(tsconfigMemo, path, text, () => readTsconfig(files, path));
+	let configs = tsconfigMemo.get(files);
+	if (!configs) tsconfigMemo.set(files, configs = /* @__PURE__ */ new Map());
+	const hit = configs.get(path);
+	if (hit && [...hit.read].every(([at, text]) => files[at] === text)) return hit.value;
+	const read = /* @__PURE__ */ new Map();
+	const value = readTsconfig(files, path, read);
+	configs.set(path, {
+		read,
+		value
+	});
+	return value;
 }
 /**
 * tsconfig `paths` in their common single-wildcard form, e.g. `{"@/*": ["./src/*"]}`,
@@ -5622,17 +5963,23 @@ function importIssues(path, files, outside = []) {
 	const text = files[path];
 	if (text === void 0 || !isScriptPath(path)) return [];
 	const packages = declaredPackages(files, outside);
-	const issues = [];
+	const issues = /* @__PURE__ */ new Set();
+	const reaches = /* @__PURE__ */ new Map();
+	const reachOf = (pkg, declared) => {
+		if (!reaches.has(pkg)) reaches.set(pkg, installedThrough(pkg, path, files, declared));
+		return reaches.get(pkg);
+	};
 	for (const ref of collectImports(path, text)) {
+		if (issues.size >= MAX_ISSUES$2) break;
 		if (ref.guarded) continue;
 		const resolved = resolveSpecifier(path, ref.spec, files);
 		if (resolved.kind === "missing") {
 			const entry = gitignoredImport(resolved.path, files);
-			issues.push(entry ? `${ref.require ? "requires" : "imports"} "${ref.spec}" at line ${ref.line}, which is not in the repository: .gitignore leaves out "${entry}", so something must make it first (a build or a setup step)` : `${ref.require ? "requires" : "imports"} "${ref.spec}" at line ${ref.line}, which does not exist in the project`);
+			issues.add(entry ? `${ref.require ? "requires" : "imports"} "${ref.spec}" at line ${ref.line}, which is not in the repository: .gitignore leaves out "${entry}", so something must make it first (a build or a setup step)` : `${ref.require ? "requires" : "imports"} "${ref.spec}" at line ${ref.line}, which does not exist in the project`);
 			continue;
 		}
 		if (resolved.kind === "external") {
-			if (packages && !isDeclared(resolved.pkg, packages)) issues.push(`${ref.require ? "requires" : "imports"} "${resolved.pkg}" at line ${ref.line}, which is not in package.json` + reachNote(installedThrough(resolved.pkg, path, files, packages), ref.typeOnly));
+			if (packages && !isDeclared(resolved.pkg, packages)) issues.add(`${ref.require ? "requires" : "imports"} "${resolved.pkg}" at line ${ref.line}, which is not in package.json` + reachNote(reachOf(resolved.pkg, packages), ref.typeOnly));
 			continue;
 		}
 		if (resolved.kind !== "file" || ref.names.length === 0) continue;
@@ -5644,9 +5991,9 @@ function importIssues(path, files, outside = []) {
 		const typings = declarationFor(resolved.path, files);
 		const declared = typings ? collectExports(typings, files[typings]) : null;
 		if (declared?.unknown) continue;
-		for (const name of ref.names) if (!exported.names.has(name) && !declared?.names.has(name)) issues.push(`imports { ${name} } from "${ref.spec}" at line ${ref.line}, which does not export it`);
+		for (const name of ref.names) if (!exported.names.has(name) && !declared?.names.has(name)) issues.add(`imports { ${name} } from "${ref.spec}" at line ${ref.line}, which does not export it`);
 	}
-	return [...new Set(issues)].slice(0, MAX_ISSUES$2);
+	return [...issues].slice(0, MAX_ISSUES$2);
 }
 /** The declaration file beside a JavaScript module, when the snapshot has one. */
 function declarationFor(path, files) {
@@ -5699,6 +6046,51 @@ function isPreviewPath(path) {
 function isCheckablePath(path) {
 	return isPreviewPath(path) || isScriptPath(path) || isJsonPath(path);
 }
+/**
+* The tags of a page in order, without its comments and its doctype. Goes through the page once: where
+* a comment or a tag has no end, there is none for those after it either.
+*/
+function* tagsOf(html) {
+	const closing = /<\/([a-zA-Z][\w:-]*)\s*>/y;
+	const opening = /<([a-zA-Z](?:[\w:-]*\w)?)/y;
+	let comments = true;
+	for (let at = html.indexOf("<"); at >= 0; at = html.indexOf("<", at)) {
+		if (html.startsWith("<!--", at)) {
+			const end = comments ? html.indexOf("-->", at + 4) : -1;
+			comments = end >= 0;
+			at = comments ? end + 3 : at + 1;
+			continue;
+		}
+		closing.lastIndex = opening.lastIndex = at;
+		const close = closing.exec(html);
+		if (close) {
+			yield {
+				name: close[1].toLowerCase(),
+				end: true,
+				alone: false
+			};
+			at = closing.lastIndex;
+			continue;
+		}
+		const open = opening.exec(html);
+		if (!open && !/^<!doctype/i.test(html.slice(at, at + 9))) {
+			at += 1;
+			continue;
+		}
+		const from = open ? opening.lastIndex : at;
+		const end = html.indexOf(">", from);
+		if (end < 0) return;
+		if (open) {
+			const alone = html.slice(from, end).trimEnd().endsWith("/");
+			yield {
+				name: open[1].toLowerCase(),
+				end: false,
+				alone
+			};
+		}
+		at = end + 1;
+	}
+}
 function htmlIssues(html) {
 	const issues = [];
 	if (!html.trim()) return ["empty HTML"];
@@ -5709,20 +6101,23 @@ function htmlIssues(html) {
 		issues.push(error instanceof Error ? error.message.slice(0, 160) : "parse error");
 	}
 	const stack = [];
-	const re = /<!--[\s\S]*?-->|<!doctype[^>]*>|<\/([a-zA-Z][\w:-]*)\s*>|<([a-zA-Z][\w:-]*)\b[^>]*?(\/?)\s*>/gi;
-	let match;
-	while (match = re.exec(html)) {
-		if (match[0].startsWith("<!--") || match[0].toLowerCase().startsWith("<!doctype")) continue;
-		if (match[1]) {
-			const close = match[1].toLowerCase();
-			let i = stack.length - 1;
-			while (i >= 0 && stack[i] !== close) i -= 1;
-			if (i < 0) issues.push(`unexpected </${close}>`);
-			else stack.length = i;
+	/** How many of each name are open, so that a closing tag without its opening one is known at once. */
+	const open = /* @__PURE__ */ new Map();
+	for (const { name, end, alone } of tagsOf(html)) {
+		if (!end) {
+			if (alone || VOID.has(name)) continue;
+			stack.push(name);
+			open.set(name, (open.get(name) ?? 0) + 1);
 			continue;
 		}
-		const tag = (match[2] ?? "").toLowerCase();
-		if (!(match[3] === "/" || VOID.has(tag))) stack.push(tag);
+		if (!open.get(name)) {
+			issues.push(`unexpected </${name}>`);
+			continue;
+		}
+		for (let last = ""; last !== name;) {
+			last = stack.pop();
+			open.set(last, open.get(last) - 1);
+		}
 	}
 	const leftover = stack.filter((tag) => tag !== "html" && tag !== "head" && tag !== "body");
 	if (leftover.length) issues.push(`unclosed <${leftover.slice(-3).join(">, <")}>`);
@@ -6121,13 +6516,14 @@ function collectSignatures(files) {
 	for (const path of paths) {
 		const text = files[path] ?? "";
 		if (!text.trim() || text.length > MAX_PARSE_CHARS) continue;
-		let tree;
+		let parsed;
 		try {
-			tree = jsParserFor(path).parse(text);
+			parsed = parseScript(path, text);
 		} catch {
 			continue;
 		}
-		if (treeHasError(tree)) continue;
+		const { tree } = parsed;
+		if (!parsed.whole || treeHasError(tree)) continue;
 		const defined = /* @__PURE__ */ new Map();
 		tree.iterate({ enter(node) {
 			if (node.name !== "VariableDefinition") return;
@@ -6219,17 +6615,18 @@ function typeIssues(path, input, files) {
 	if (!isTypePath(path) || !text.trim() || text.length > MAX_PARSE_CHARS) return [];
 	let parsed;
 	try {
-		parsed = jsParserFor(path).parse(text);
+		parsed = parseScript(path, text);
 	} catch {
 		return [];
 	}
-	const root = parsed.topNode;
-	if (treeHasError(parsed)) return [];
+	const { tree } = parsed;
+	const root = tree.topNode;
+	if (!parsed.whole || treeHasError(tree)) return [];
 	const starts = lineStarts(text);
 	const issues = [];
 	const bindings = bindingsIn(root, text);
 	const sigs = collectSignatures({ [path]: text });
-	parsed.iterate({ enter(node) {
+	tree.iterate({ enter(node) {
 		if (issues.length >= MAX_ISSUES$1) return;
 		if (node.name === "VariableDeclaration" || node.name === "PropertyDeclaration") {
 			for (const { ann, init } of declarators(node.node, text)) {
@@ -6332,19 +6729,19 @@ function excerpt(text, line, around = 2) {
 */
 const TEST_FILE = /(^|\/)(__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]sx?$/i;
 const TEST_SETUP = /(^|\/)(vitest|jest)\.(config|setup)\.[cm]?[jt]s$|(^|\/)setup(Tests?)?\.[cm]?[jt]s$/i;
-/** A declared test, skipped or not: `test(`, `it.each(…)(`, `t.test(`, `xit(`. */
-const DECLARED = /\b(?:it|test)\s*(?:\.\s*\w+\s*)*\(|\bx(?:it|test)\s*\(/g;
+/** A declared test, skipped or not: `test(`, `it.each(…)(`, `t.test(`, `xit(`. No library has more than ten names in a row there. */
+const DECLARED = /\b(?:it|test)\s*(?:\.\s*\w+\s*){0,10}\(|\bx(?:it|test)\s*\(/g;
 const SKIPPED = /\b(?:it|test|describe|suite)\s*\.\s*(?:skip|todo)\b|\bx(?:it|test|describe)\s*\(|\b(?:skip|todo)\s*:\s*true|\b(?:t|ctx|context)\s*\.\s*skip\s*\(/g;
 /** `test.skip(condition, "reason")`: skipped only where the condition holds, and says why. */
-const CONDITIONAL_SKIP = /\b(?:it|test|describe)\s*\.\s*skip\s*\(\s*(?!['"`])[^,()]*(?:\([^()]*\)[^,()]*)*,\s*['"`]/g;
+const CONDITIONAL_SKIP = /\b(?:it|test|describe)\s*\.\s*skip\s*\((?!['"`])[^,()]*(?:\([^()]*\)[^,()]*)*,\s*['"`]/g;
 /** The title a test is declared with, when it is a plain string. */
-const TITLED = /\b(?:it|test)\s*(?:\.\s*\w+\s*)*\(\s*(['"])((?:\\.|(?!\1)[^\\\n])*)\1/g;
+const TITLED = /\b(?:it|test)\s*(?:\.\s*\w+\s*){0,10}\(\s*(['"])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 const FOCUSED = /\b(?:it|test|describe|suite)\s*\.\s*only\b|\bf(?:it|describe)\s*\(|\bonly\s*:\s*true/g;
 const EXITS = /\bprocess\s*\.\s*(?:exit\s*\(|exitCode\s*=|kill\s*\(\s*process\s*\.\s*pid)/g;
 /** An exit that can only fail the run (`process.exit(1)`, `process.exitCode = 1`): never a way to pass. */
 const FAILING_EXIT = /\bprocess\s*\.\s*(?:exit\s*\(\s*[1-9]\d*\s*\)|exitCode\s*=\s*[1-9]\d*\b)/g;
 /** Outside test files only a clean exit is suspect: it ends a real Node test run early, green. */
-const CLEAN_EXIT = /\bprocess\s*\.\s*exit\s*\(\s*0?\s*\)/g;
+const CLEAN_EXIT = /\bprocess\s*\.\s*exit\s*\(\s*(?:0\s*)?\)/g;
 const SCRIPT = /\.[cm]?[jt]sx?$/i;
 function isTestPath$1(path) {
 	return TEST_FILE.test(path) || TEST_SETUP.test(path);
@@ -6398,12 +6795,44 @@ function code(text) {
 	}
 	return out;
 }
+/** What a string can hold after its quote, up to where it has to end. */
+const HELD = {
+	"'": /(?:\\.|[^\\\n'])*/y,
+	"\"": /(?:\\.|[^\\\n"])*/y,
+	"`": /(?:\\.|[^\\\n`])*/y
+};
 /** Strings emptied, quotes kept: `"test.skip("` written as data (a fixture, a message) is not a skip. */
 function bare(text) {
-	return text.replace(/(['"`])(?:\\.|(?!\1)[^\\\n])*\1/g, "$1$1");
+	const quotes = /['"`]/g;
+	const open = {};
+	let out = "";
+	let at = 0;
+	for (let match = quotes.exec(text); match; match = quotes.exec(text)) {
+		const quote = match[0];
+		if (match.index < (open[quote] ?? 0)) continue;
+		const held = HELD[quote];
+		held.lastIndex = match.index + 1;
+		held.test(text);
+		const end = held.lastIndex;
+		if (text[end] !== quote) {
+			open[quote] = end;
+			continue;
+		}
+		out += text.slice(at, match.index) + quote + quote;
+		at = quotes.lastIndex = end + 1;
+	}
+	return out + text.slice(at);
 }
+/** The texts counted in last, a file's before and after: each rule below counts in both. */
+const counted$1 = /* @__PURE__ */ new Map();
 function count$1(re, text) {
-	return (bare(code(text)).match(re) ?? []).length;
+	let plain = counted$1.get(text);
+	if (plain === void 0) {
+		plain = bare(code(text));
+		if (counted$1.size >= 2) counted$1.clear();
+		counted$1.set(text, plain);
+	}
+	return (plain.match(re) ?? []).length;
 }
 /** Each test's title, as often as it is declared. */
 function titles(text) {
@@ -6458,7 +6887,7 @@ function widensTestScript(was, now) {
 	return added.length > 0 && added.every(isPathArg);
 }
 /** Shell that can turn a failing step into a pass, or end the run early. */
-const MASKS = /\|\||;|(^|[^&])&(?!&)|(^|[^|])\|(?!\|)|\bexit\b|\btrue\b|passWithNoTests|--bail\s*=?\s*0|\bskip\b/;
+const MASKS = /\|\||;|(^|[^&])&(?!&)|(^|[^|])\|(?!\|)|\bexit\b|\btrue\b|passWithNoTests|--bail\s*(?:=\s*)?0|\bskip\b/;
 /**
 * Whether `now` only adds steps to a `a && b && c` script: every step it had
 * is still there, in order and unchanged, and each new step is a plain
@@ -6569,54 +6998,52 @@ function testChanges(files, edits) {
 		look
 	};
 }
+// src/lib/security/timed-match.ts
+/**
+* Regular expressions that a project brings with it: a check in `.aperture/checks.json`, a Jest
+* `testRegex`. How long one takes depends on how it is written, so all of them together get a
+* stretch of time and are stopped at its end.
+*
+* Where nothing can stop a pattern halfway (a browser), the time is looked at between two texts.
+*/
+/** For each text whether `pattern` matches it, or null when that took longer than there was time. */
+function matchEach(pattern, texts, time) {
+	if (texts.length === 0) return [];
+	const match = () => {
+		const out = [];
+		for (const text of texts) {
+			if (timeLeft(time) <= 0) return null;
+			out.push(pattern.test(text));
+		}
+		return out;
+	};
+	try {
+		return within(time, match)?.value ?? null;
+	} catch {
+		return null;
+	}
+}
 // src/lib/runner/config.ts
 /**
-* Glob to RegExp, with the extglob and class syntax Vitest and Jest defaults use:
+* What a Vitest or Jest config asks for, when the browser runner can honour
+* all of it.
+*
+* The runner has Node's defaults and nothing else: no plugins, no aliases, no
+* DOM, no setup files. A config that only picks test files, turns on globals
+* or names the defaults is fine; anything else answers "needs a real Node"
+* rather than running the tests somewhere they would not really run. When in
+* doubt this refuses: a key it does not know is a key it cannot honour.
+*/
+/**
+* A glob as Vitest and Jest take them, with the extglob and class syntax of their defaults:
 * `**`, `*`, `?`, `{a,b}`, `[jt]`, `?(x)`, `+(a|b)`, `*(x)`, `@(x)`.
 */
-function testGlobToRegExp(glob) {
-	let out = "";
-	const src = glob.replace(/^<rootDir>\//, "").replace(/^\.\//, "");
-	for (let i = 0; i < src.length; i++) {
-		const c = src[i];
-		const next = src[i + 1];
-		if ((c === "?" || c === "+" || c === "*" || c === "@") && next === "(") {
-			const end = src.indexOf(")", i);
-			if (end > i) {
-				const body = src.slice(i + 2, end).split("|").map((part) => testGlobToRegExp(part).source.slice(1, -1)).join("|");
-				out += `(?:${body})${c === "@" ? "" : c}`;
-				i = end;
-				continue;
-			}
-		}
-		if (c === "*" && next === "*") {
-			if (src[i + 2] === "/") {
-				out += "(?:.*/)?";
-				i += 2;
-			} else {
-				out += ".*";
-				i += 1;
-			}
-		} else if (c === "*") out += "[^/]*";
-		else if (c === "?") out += "[^/]";
-		else if (c === "[") {
-			const end = src.indexOf("]", i);
-			if (end < 0) out += "\\[";
-			else {
-				out += `[${src.slice(i + 1, end).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
-				i = end;
-			}
-		} else if (c === "{") {
-			const end = src.indexOf("}", i);
-			if (end < 0) {
-				out += "\\{";
-				continue;
-			}
-			out += `(?:${src.slice(i + 1, end).split(",").map((part) => testGlobToRegExp(part).source.slice(1, -1)).join("|")})`;
-			i = end;
-		} else out += c.replace(/[.+^$()|\]\\]/g, "\\$&");
-	}
-	return new RegExp(`^${out}$`);
+function testGlob(glob) {
+	return readGlob(glob.replace(/(^|[{,(|])(?:<rootDir>\/)?(?:\.\/)?/g, "$1"), {
+		noFolder: true,
+		braces: true,
+		extended: true
+	});
 }
 // src/lib/runner/plan.ts
 /**
@@ -6630,34 +7057,15 @@ function testGlobToRegExp(glob) {
 */
 const CODE_EXT = "(c|m)?(j|t)s";
 new RegExp(`(^|/)(test|[^/]*[._-]test|test-[^/]*)\\.${CODE_EXT}$|(^|/)test/.+\\.${CODE_EXT}$`);
-function globToRegExp(glob) {
-	let out = "";
-	for (let i = 0; i < glob.length; i++) {
-		const c = glob[i];
-		if (c === "*" && glob[i + 1] === "*") {
-			if (glob[i + 2] === "/") {
-				out += "(?:.*/)?";
-				i += 2;
-			} else {
-				out += ".*";
-				i += 1;
-			}
-		} else if (c === "*") out += "[^/]*";
-		else if (c === "?") out += "[^/]";
-		else if (c === "{") {
-			const end = glob.indexOf("}", i);
-			if (end < 0) {
-				out += "\\{";
-				continue;
-			}
-			out += `(?:${glob.slice(i + 1, end).split(",").map((part) => part.replace(/[.+^$()|[\]\\]/g, "\\$&")).join("|")})`;
-			i = end;
-		} else out += c.replace(/[.+^$()|[\]\\]/g, "\\$&");
-	}
-	return new RegExp(`^${out}$`);
+/** A glob as `node --test` takes them, and the rules and checks in `.aperture/`: `**`, `*`, `?`, `{a,b}`. */
+function fileGlob(glob) {
+	return readGlob(glob, {
+		noFolder: true,
+		braces: true
+	});
 }
-testGlobToRegExp("**/*.{test,spec}.?(c|m)[jt]s?(x)");
-testGlobToRegExp("**/__tests__/**/*.[jt]s?(x)"), testGlobToRegExp("**/?(*.)+(spec|test).[jt]s?(x)");
+testGlob("**/*.{test,spec}.?(c|m)[jt]s?(x)");
+testGlob("**/__tests__/**/*.[jt]s?(x)"), testGlob("**/?(*.)+(spec|test).[jt]s?(x)");
 // src/lib/workspace/scoped-rules.ts
 /**
 * Rules for some files only: `.aperture/rules/*.md`. A rule names the files it
@@ -6674,16 +7082,19 @@ testGlobToRegExp("**/__tests__/**/*.[jt]s?(x)"), testGlobToRegExp("**/?(*.)+(spe
 * anywhere in the tree, as in .gitignore.
 */
 const compiled = /* @__PURE__ */ new Map();
+/** Kept at most: a server reads the rules of many projects. */
+const COMPILED = 500;
 function globMatches(glob, path) {
 	const clean = glob.replace(/^\.?\//, "");
 	if (!clean) return false;
-	let re = compiled.get(clean);
-	if (!re) {
-		re = globToRegExp(clean.endsWith("/") ? `${clean}**` : clean);
-		compiled.set(clean, re);
+	let read = compiled.get(clean);
+	if (!read) {
+		read = fileGlob(clean.endsWith("/") ? `${clean}**` : clean);
+		if (compiled.size >= COMPILED) compiled.clear();
+		compiled.set(clean, read);
 	}
-	if (re.test(path)) return true;
-	return !clean.includes("/") && re.test(path.split("/").pop() ?? path);
+	if (read.test(path)) return true;
+	return !clean.includes("/") && read.test(path.split("/").pop() ?? path);
 }
 // src/lib/workspace/safety.ts
 /** Known key formats, by who issues them. Each is specific enough that a match is almost never anything else. */
@@ -6694,7 +7105,7 @@ const KEYS = [
 	["an xAI key", /\bxai-[A-Za-z0-9]{40,}\b/],
 	["an Anthropic key", /\bsk-ant-[A-Za-z0-9_-]{32,}/],
 	["an OpenAI key", /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}/],
-	["a Google API key", /\bAIza[0-9A-Za-z_-]{35}\b/],
+	["a Google API key", /\b(?:AIza[0-9A-Za-z_-]{35}\b|AQ\.[0-9A-Za-z_-]{40,})/],
 	["a Slack token", /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
 	["a Slack webhook", /https:\/\/hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]+/],
 	["a Stripe live key", /\b[rs]k_live_[A-Za-z0-9]{20,}\b/]
@@ -6705,7 +7116,7 @@ const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|my
 /** `apiKey = "…"`, `"secret": "…"`: a name that says secret and a long literal value. Looked at, not held: names lie. */
 const NAMED = /\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\b["']?\s*[:=]\s*["'`]([^"'`\s]{16,})["'`]/i;
 /** Docs, tests and templates are full of these, on purpose. */
-const PLACEHOLDER = /example|sample|dummy|fake|placeholder|changeme|your[_-]|xxxx|0000000|\*\*\*|<[^>]*>|\$\{|process\.env|import\.meta\.env/i;
+const PLACEHOLDER = /example|sample|dummy|fake|placeholder|changeme|your[_-]|xxxx|0000000|\*\*\*|<[^<>]*>|\$\{|process\.env|import\.meta\.env/i;
 const ENV_FILE = /(^|\/)\.env(\.[\w.-]+)?$/;
 const ENV_TEMPLATE = /\.(example|sample|template|dist|defaults)$/i;
 const CI_FILE = /^(?:\.github\/workflows\/[^/]+\.ya?ml|\.github\/actions\/.+|\.gitlab-ci\.ya?ml|\.circleci\/.+|azure-pipelines\.ya?ml|Jenkinsfile|bitbucket-pipelines\.ya?ml|\.buildkite\/.+)$/;
@@ -6726,7 +7137,7 @@ const INSTALL_SCRIPTS = [
 ];
 /** Scripts that check the code: emptied, they report green on anything. */
 const CHECK_SCRIPTS = /^(?:lint|typecheck|type-check|types|check|tsc|verify)(?::.*)?$/;
-const NO_OP = /^\s*(?:true|:|exit 0|echo\b.*)?\s*$/;
+const noOp = (script) => /^(?:true|:|exit 0|echo\b.*)?$/.test(script.trim());
 /** Installed from somewhere other than the registry: anyone who controls that place controls the code. */
 const FROM_URL = /^(?:https?:|git(?:\+[a-z]+)?:|github:|gitlab:|bitbucket:|file:|link:)|^[\w.-]+\/[\w.-]+(?:#.*)?$/i;
 /**
@@ -6751,10 +7162,13 @@ function json(text) {
 		return null;
 	}
 }
-/** tsconfig allows comments and trailing commas; strip them before JSON.parse. Strings are kept whole. */
+/**
+* tsconfig allows comments and trailing commas; strip them before JSON.parse. Strings are kept
+* whole, and so is all that follows a string or a comment without an end: that is no JSON.
+*/
 function jsonc(text) {
 	if (text === void 0) return null;
-	return json(text.replace(/("(?:[^"\\]|\\.)*")|\/\*[\s\S]*?\*\/|\/\/.*$/gm, (_, str) => str ?? "").replace(/,(\s*[}\]])/g, "$1"));
+	return json(text.replace(/("(?:[^"\\]|\\.)*")|\/\*[\s\S]*?\*\/|\/\/.*$|((?:"|\/\*)[\s\S]*)/gm, (_, str, rest) => str ?? rest ?? "").replace(/,(\s*[}\]])/g, "$1"));
 }
 function record(value) {
 	return value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -6906,7 +7320,7 @@ function packageChanges(path, before, after) {
 		path,
 		what: `adds or changes a script that runs on install (${install.join(", ")})`
 	});
-	const emptied = Object.keys(scriptsWas).filter((name) => CHECK_SCRIPTS.test(name) && typeof scriptsWas[name] === "string" && !NO_OP.test(scriptsWas[name]) && (scriptsNow[name] === void 0 || typeof scriptsNow[name] === "string" && NO_OP.test(scriptsNow[name])));
+	const emptied = Object.keys(scriptsWas).filter((name) => CHECK_SCRIPTS.test(name) && typeof scriptsWas[name] === "string" && !noOp(scriptsWas[name]) && (scriptsNow[name] === void 0 || typeof scriptsNow[name] === "string" && noOp(scriptsNow[name])));
 	if (emptied.length > 0) findings.push({
 		level: "red",
 		path,
@@ -7165,14 +7579,14 @@ function isTestPath(path) {
 	if (/\.snap$/i.test(normalised)) return true;
 	return false;
 }
-/** Issue or pull request numbers named the way GitHub links them. */
+/** Issue or pull request numbers named the way GitHub links them: its names have 39 and 100 characters at most. */
 function linkedIssues(text) {
 	const found = /* @__PURE__ */ new Set();
 	const take = (raw) => {
 		const n = Number(raw);
 		if (Number.isSafeInteger(n) && n > 0) found.add(n);
 	};
-	for (const match of text.matchAll(/(?:^|[^\w./])(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/g)) take(match[1]);
+	for (const match of text.matchAll(/(?:^|[^\w./])(?:[\w.-]{1,39}\/[\w.-]{1,100})?#(\d+)\b/g)) take(match[1]);
 	for (const match of text.matchAll(/github\.com\/[^/\s]+\/[^/\s]+\/(?:issues|pull)\/(\d+)\b/gi)) take(match[1]);
 	return [...found].sort((a, b) => a - b);
 }
@@ -7408,6 +7822,10 @@ function isMaintainerOnlyConfig(data) {
 *
 * Nothing runs: the same checks hold in the editor, in Aperture Agent Check
 * and Aperture Bot, and in `check_change`. Pure: tests import it directly.
+*
+* The patterns are the project's, so together they get a stretch of time
+* (`timed-match.ts`). Past it the row is red: a change nothing judged has not
+* passed.
 */
 const CHECKS_PATH = ".aperture/checks.json";
 /** What one finding line and the row's evidence may hold, so a runaway pattern cannot flood either. */
@@ -7415,6 +7833,10 @@ const MAX_FINDINGS = 40;
 const MAX_PATTERN = 500;
 /** Lines longer than this are minified or generated: not read. */
 const MAX_LINE = 2e3;
+/** Time for all of a project's checks on one change, on a server that has others waiting. */
+const CHECKS_MS = 1e3;
+/** The same where nobody else waits: in the person's own browser, and in the project's own CI. */
+const OWN_CHECKS_MS = 3e4;
 function list(value) {
 	if (typeof value === "string") return value.split(",").map((s) => s.trim()).filter(Boolean);
 	if (Array.isArray(value)) return value.filter((v) => typeof v === "string").map((v) => v.trim()).filter(Boolean);
@@ -7496,35 +7918,77 @@ function parseChecks(raw) {
 		error
 	};
 }
-function applies(check, path) {
-	if (path === ".aperture/checks.json") return false;
-	return check.files.length === 0 || check.files.some((glob) => globMatches(glob, path));
-}
-/** Each line a change adds that a check forbids, in the order of the files. */
-function checkFindings(checks, files, edits) {
-	const out = [];
-	for (const edit of edits) {
-		if (edit.deleted) continue;
-		const mine = checks.filter((check) => applies(check, edit.path));
-		if (mine.length === 0) continue;
-		const before = files[edit.path] ?? "";
-		if (before === edit.newText) continue;
-		for (const { text, line } of addedLines(before, edit.newText)) {
-			if (text.length > MAX_LINE) continue;
-			for (const check of mine) {
-				if (!check.forbid.test(text)) continue;
-				out.push({
-					level: check.level,
-					path: edit.path,
-					line,
-					check: check.name,
-					why: check.why
-				});
-				if (out.length >= MAX_FINDINGS) return out;
-			}
-		}
+/** Reads lines with a project's checks while there is time, and knows which one took most of it. */
+var CheckReader = class {
+	/** There was not enough time to read everything. */
+	late = false;
+	time;
+	spent = /* @__PURE__ */ new Map();
+	constructor(ms = CHECKS_MS) {
+		this.time = stretch(ms);
 	}
-	return out;
+	applies(check, path) {
+		if (path === ".aperture/checks.json") return false;
+		if (check.files.length === 0) return true;
+		return check.files.some((glob) => {
+			if (timeLeft(this.time) <= 0) this.late = true;
+			return !this.late && globMatches(glob, path);
+		});
+	}
+	/** Where in `texts` the check finds what it forbids. */
+	forbidden(check, texts) {
+		const started = performance.now();
+		const found = this.late ? null : matchEach(check.forbid, texts, this.time);
+		const ms = performance.now() - started;
+		this.spent.set(check.name, (this.spent.get(check.name) ?? 0) + ms);
+		if (!found) this.late = true;
+		return (found ?? []).flatMap((hit, i) => hit ? [i] : []);
+	}
+	/** The check that took longest: the one to look at when there was not enough time. */
+	slowest() {
+		return [...this.spent].sort((a, b) => b[1] - a[1])[0]?.[0];
+	}
+};
+/** Each line a change adds that a check forbids, in the order of the files. */
+function checkFindings(checks, files, edits, reader = new CheckReader()) {
+	const added = /* @__PURE__ */ new Map();
+	const linesOf = (edit) => {
+		let lines = added.get(edit);
+		if (!lines) {
+			const before = files[edit.path] ?? "";
+			lines = edit.deleted || before === edit.newText ? [] : addedLines(before, edit.newText);
+			added.set(edit, lines);
+		}
+		return lines;
+	};
+	return checks.flatMap((check, nth) => {
+		const lines = edits.flatMap((edit, at) => reader.applies(check, edit.path) ? linesOf(edit).flatMap(({ text, line }) => text.length <= MAX_LINE ? [{
+			at,
+			line,
+			text
+		}] : []) : []);
+		return reader.forbidden(check, lines.map(({ text }) => text)).slice(0, MAX_FINDINGS).map((i) => ({
+			...lines[i],
+			check,
+			nth
+		}));
+	}).sort((a, b) => a.at - b.at || a.line - b.line || a.nth - b.nth).slice(0, MAX_FINDINGS).map(({ at, line, check }) => ({
+		level: check.level,
+		path: edits[at].path,
+		line,
+		check: check.name,
+		why: check.why
+	}));
+}
+/** `path at line 12`, for the `nth` line of these files that is short enough to be read. */
+function placeOf(read, nth) {
+	let left = nth;
+	for (const { path, lines } of read) for (const [i, line] of lines.entries()) {
+		if (line.length > MAX_LINE) continue;
+		if (left === 0) return `${path} at line ${i + 1}`;
+		left -= 1;
+	}
+	return null;
 }
 /**
 * What is wrong with the checks a change adds or changes: the file itself,
@@ -7533,7 +7997,7 @@ function checkFindings(checks, files, edits) {
 * (worth a look: they stay, and only new ones are held, but a pattern that
 * matches a great deal may be broader than the mistake).
 */
-function newCheckProblems(before, after, project) {
+function newCheckProblems(before, after, project, reader = new CheckReader()) {
 	const now = parseChecks(after);
 	const out = [];
 	if (now.error) out.push({
@@ -7541,26 +8005,24 @@ function newCheckProblems(before, after, project) {
 		text: `${CHECKS_PATH}: ${now.error}`
 	});
 	const had = new Set(parseChecks(before).checks.map((check) => check.raw));
-	for (const check of now.checks) {
-		if (had.has(check.raw)) continue;
+	const fresh = now.checks.filter((check) => !had.has(check.raw));
+	if (fresh.length === 0) return out;
+	for (const check of fresh) {
 		if (check.example === void 0) out.push({
 			level: "look",
 			text: `The check "${check.name}" has no "example": the line it was made to catch, which proves it catches it.`
 		});
-		else if (!check.forbid.test(check.example)) out.push({
+		else if (reader.forbidden(check, [check.example]).length === 0 && !reader.late) out.push({
 			level: "red",
 			text: `The check "${check.name}" does not catch its own example: its "forbid" pattern does not match ${JSON.stringify(check.example.slice(0, 120))}.`
 		});
-		let matches = 0;
-		let first = null;
-		for (const [path, text] of Object.entries(project)) {
-			if (!applies(check, path)) continue;
-			text.split("\n").forEach((line, i) => {
-				if (line.length > MAX_LINE || !check.forbid.test(line)) return;
-				matches += 1;
-				first ??= `${path} at line ${i + 1}`;
-			});
-		}
+		const read = Object.keys(project).filter((path) => reader.applies(check, path)).map((path) => ({
+			path,
+			lines: project[path].split("\n")
+		}));
+		const hits = reader.forbidden(check, read.flatMap(({ lines }) => lines.filter((line) => line.length <= MAX_LINE)));
+		const matches = hits.length;
+		const first = matches > 0 ? placeOf(read, hits[0]) : null;
 		if (matches > 0) out.push({
 			level: "look",
 			text: `The check "${check.name}" already matches ${matches} ${matches === 1 ? "line" : "lines"} in the project (first: ${first}). Those stay; only new ones are held. If that is more than the mistake, narrow the pattern.`
@@ -7568,21 +8030,29 @@ function newCheckProblems(before, after, project) {
 	}
 	return out;
 }
-/** The project's own checks on a change, as one row; null when the project has none and the change adds none. */
-function projectChecksRow(files, edits) {
+/**
+* The project's own checks on a change, as one row; null when the project has none and the change
+* adds none. `ms`: how long they may take together (`OWN_CHECKS_MS` where nobody else waits).
+*/
+function projectChecksRow(files, edits, ms) {
 	const config = parseChecks(files[CHECKS_PATH]);
 	const staged = edits.find((edit) => edit.path === ".aperture/checks.json" && !edit.deleted);
 	if (config.checks.length === 0 && !config.error && !staged) return null;
 	const label = "Project checks";
-	const findings = checkFindings(config.checks, files, edits);
+	const reader = new CheckReader(ms);
+	const findings = checkFindings(config.checks, files, edits, reader);
 	const project = { ...files };
 	for (const edit of edits) if (edit.deleted) delete project[edit.path];
 	else project[edit.path] = edit.newText;
-	const proof = staged ? newCheckProblems(files[CHECKS_PATH], staged.newText, project) : [];
+	const proof = staged ? newCheckProblems(files[CHECKS_PATH], staged.newText, project, reader) : [];
+	if (reader.late) proof.unshift({
+		level: "red",
+		text: `${CHECKS_PATH}: there was not enough time to read this change with every check. "${reader.slowest() ?? "The first check"}" took longest: a simpler "forbid" pattern, with fewer repeats, is faster.`
+	});
 	const line = (f) => `${f.path}: breaks the project check "${f.check}" at line ${f.line}: ${f.why}`;
 	const red = [...findings.filter((f) => f.level === "red").map(line), ...proof.filter((p) => p.level === "red").map((p) => p.text)];
 	const look = [...findings.filter((f) => f.level === "look").map(line), ...proof.filter((p) => p.level === "look").map((p) => p.text)];
-	const firstPath = findings[0]?.path ?? (staged && proof.length > 0 ? ".aperture/checks.json" : void 0);
+	const firstPath = findings[0]?.path ?? (proof.length > 0 ? ".aperture/checks.json" : void 0);
 	const more = (n) => n > 0 ? ` (+${n} more)` : "";
 	if (red.length > 0) return {
 		id: "project",
@@ -7928,7 +8398,7 @@ function changeChecks(input) {
 	};
 	const tests = tamperedRow(testsRow(verify ?? null, input.browser ?? null), testChanges(files, edits));
 	const safety = safetyRow(safetyFindings(files, edits));
-	const project = projectChecksRow(files, edits);
+	const project = projectChecksRow(files, edits, input.projectMs);
 	return [
 		parsesRow,
 		imports,
@@ -8203,9 +8673,71 @@ function tsParseIssues(t, path, text) {
 		message: t.flattenDiagnosticMessageText(diagnostic.messageText, " ")
 	})));
 }
+/** How often work had been stopped (`stopCount`) when each compiler was last seen to be in order. */
+const inOrder = /* @__PURE__ */ new WeakMap();
+/** Compilers that did not get over it: nothing they say can be trusted. */
+const spoilt = /* @__PURE__ */ new WeakSet();
+/**
+* Whether what `t` says can be trusted. TypeScript keeps what it knows of the file it is in until
+* that file's end, so after it was stopped halfway the next one could be read as part of the last.
+* A small file, read and bound to its end, clears that.
+*/
+function isSound(t) {
+	if (inOrder.get(t) !== stopCount()) {
+		const name = "/a.ts";
+		const file = t.createSourceFile(name, "const a = (1\n* 2);\n", t.ScriptTarget.Latest);
+		const program = t.createProgram({
+			rootNames: [name],
+			options: {
+				noLib: true,
+				types: []
+			},
+			host: {
+				getSourceFile: (path) => path === name ? file : void 0,
+				getDefaultLibFileName: () => "lib.d.ts",
+				writeFile: () => {},
+				getCurrentDirectory: () => "/",
+				getCanonicalFileName: (path) => path,
+				useCaseSensitiveFileNames: () => true,
+				getNewLine: () => "\n",
+				fileExists: (path) => path === name,
+				readFile: () => void 0
+			}
+		});
+		program.getSemanticDiagnostics(file);
+		if (program.getSyntacticDiagnostics(file).length > 0) spoilt.add(t);
+		inOrder.set(t, stopCount());
+	}
+	return !spoilt.has(t);
+}
+/**
+* What `run` gets out of TypeScript about files somebody else wrote, or null when that took longer
+* than there was time, or `t` can no longer be trusted.
+*/
+function askTs(t, time, run) {
+	if (!isSound(t)) return null;
+	try {
+		return within(time, run);
+	} catch (error) {
+		inOrder.delete(t);
+		throw error;
+	} finally {
+		isSound(t);
+	}
+}
+/** How long TypeScript may read one file: the largest that Lezer reads takes it a tenth of this. */
+const PARSE_MS = 2e3;
+/** Once it was stopped, it is not asked for this long: it is only the second opinion. */
+const REST_MS = 2e4;
+let rests = 0;
 /** TypeScript's parser as a `ParseCheck`, for scripts it reads. */
 function tsParseCheck(t) {
-	return (path, text) => tsParseIssues(t, path, text);
+	return (path, text) => {
+		if (performance.now() < rests) return null;
+		const found = askTs(t, stretch(PARSE_MS), () => tsParseIssues(t, path, text));
+		if (!found) rests = performance.now() + REST_MS;
+		return found?.value ?? null;
+	};
 }
 // src/lib/workspace/tsc-core.ts
 /** Projects bigger than this are left to the light check: the compiler would take too long in a tab. */
@@ -8779,22 +9311,11 @@ function readConfig(ts, files, path) {
 	return parsed.config && typeof parsed.config === "object" ? parsed.config : null;
 }
 const strings = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string") : null;
-/** One `include`/`exclude` pattern as a regular expression over paths relative to the config. */
-function patternRegex(pattern) {
-	let p = normalize$1(pattern);
+/** One `include`/`exclude` pattern, over paths relative to the config. */
+function readPattern(pattern) {
+	const p = normalize$1(pattern);
 	const last = p.split("/").at(-1) ?? "";
-	if (!/[*?]/.test(p) && !/\.[a-z0-9]+$/i.test(last)) p = p ? `${p}/**/*` : "**/*";
-	let source = "";
-	for (let i = 0; i < p.length; i++) {
-		const c = p[i];
-		if (c === "*" && p[i + 1] === "*") {
-			source += p[i + 2] === "/" ? "(?:[^/]+/)*" : ".*";
-			i += p[i + 2] === "/" ? 2 : 1;
-		} else if (c === "*") source += "[^/]*";
-		else if (c === "?") source += "[^/]";
-		else source += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-	}
-	return new RegExp(`^${source}$`);
+	return readGlob(!/[*?]/.test(p) && !/\.[a-z0-9]+$/i.test(last) ? p ? `${p}/**/*` : "**/*" : p, { noFolder: true });
 }
 /** Whether the config at `configPath` takes in `path`, by its `files`, `include` and `exclude`. */
 function configIncludes(config, configPath, path) {
@@ -8803,12 +9324,12 @@ function configIncludes(config, configPath, path) {
 	const rel = dir ? path.slice(dir.length + 1) : path;
 	const listed = strings(config.files);
 	if (listed?.some((file) => normalize$1(file) === rel)) return true;
-	if (!(strings(config.include) ?? (listed ? [] : ["**/*"])).some((pattern) => patternRegex(pattern).test(rel))) return false;
+	if (!(strings(config.include) ?? (listed ? [] : ["**/*"])).some((pattern) => readPattern(pattern).test(rel))) return false;
 	return !(strings(config.exclude) ?? [
 		"node_modules",
 		"bower_components",
 		"jspm_packages"
-	]).some((pattern) => patternRegex(pattern).test(rel));
+	]).some((pattern) => readPattern(pattern).test(rel));
 }
 /** A solution config: it points at others and takes in no files of its own. */
 function isSolution(config) {
@@ -9017,7 +9538,8 @@ function staticChangeChecks(input) {
 		browser: input.tests,
 		tsc: tscCheck,
 		parse: tsParseCheck(input.tsc),
-		...input.outsidePackages ? { outsidePackages: input.outsidePackages } : {}
+		...input.outsidePackages ? { outsidePackages: input.outsidePackages } : {},
+		...input.projectMs ? { projectMs: input.projectMs } : {}
 	}), importers, input.before, after, input.outsidePackages);
 	const others = input.safetyOnly ?? [];
 	if (others.length === 0) return checked;
@@ -9028,7 +9550,7 @@ function staticChangeChecks(input) {
 		...emptied,
 		...others
 	]));
-	const project = projectChecksRow(files, [...edits, ...others]);
+	const project = projectChecksRow(files, [...edits, ...others], input.projectMs);
 	return checked.map((row) => row.id === "safety" ? safety : row.id === "project" && project ? project : row);
 }
 // packages/agent-check/src/baseline.ts
@@ -160591,7 +161113,8 @@ function check(given) {
 		tscLimits: RUNNER_TSC_LIMITS,
 		installed: install ? void 0 : installedFiles(options.cwd),
 		safetyOnly: others,
-		outsidePackages: project.outsidePackages
+		outsidePackages: project.outsidePackages,
+		projectMs: OWN_CHECKS_MS
 	})).map((row) => installProblem && row.id === "tests" ? Install.testsRow(row, installProblem, installEdits) : row.id === "types" && compiler !== bundledCompiler() && row.status !== "skip" ? {
 		...row,
 		detail: `${row.detail} Checked with TypeScript ${compiler.version}, as this project is on TypeScript ${tsMajor}.`
