@@ -4672,17 +4672,17 @@ function within(time, run) {
 	if (ms <= 0) return null;
 	if (inNode === void 0) inNode = nodeLimit();
 	if (!inNode) return { value: run() };
-	const done = inNode(run, ms);
-	if (!done) time.until = Math.min(time.until, performance.now());
-	return done;
+	const result = inNode(run, ms);
+	if (result === null) time.until = Math.min(time.until, performance.now());
+	return result;
 }
 // src/lib/parser/lezer.ts
 /**
 * The JavaScript/TypeScript parser, configured per file extension.
 *
-* Syntax checking, import resolution and search chunking all parse the same
-* files, and each had grown its own copy of this. One cache means a dialect is
-* configured once for the whole process.
+* Syntax checking and import resolution parse the same files, and each had grown
+* its own copy of this. One cache means a dialect is configured once for the whole
+* process. Search does not use it: see `chunk.ts`.
 */
 const parsers = /* @__PURE__ */ new Map();
 /** `ts` for .ts/.mts/.cts, `jsx` for .jsx, both for .tsx, neither for plain .js. */
@@ -6016,6 +6016,12 @@ function importersOf(before, after, deleted) {
 function plural(n, one, many = `${one}s`) {
 	return `${n} ${n === 1 ? one : many}`;
 }
+/** "a", "a and b", "a, b and c", "a, b, c and 2 more". */
+function nameList(names, max = 3) {
+	if (names.length < 2) return names[0] ?? "";
+	if (names.length > max) return `${names.slice(0, max).join(", ")} and ${names.length - max} more`;
+	return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
 // src/lib/workspace/preview-check.ts
 const VOID = /* @__PURE__ */ new Set([
 	"area",
@@ -6886,6 +6892,13 @@ function widensTestScript(was, now) {
 	const added = scriptTokens(now.slice(was.length));
 	return added.length > 0 && added.every(isPathArg);
 }
+/**
+* A script with its quoted words in double quotes, wherever both kinds say the same to a shell.
+* Windows knows only those, so a script that moves from one kind to the other runs the same tests.
+*/
+function inDoubleQuotes(script) {
+	return script.replace(/\\[\s\S]|'([^']*)'|"(?:\\[\s\S]|[^"\\])*"/g, (part, word) => word === void 0 || /["$`\\!]/.test(word) ? part : `"${word}"`);
+}
 /** Shell that can turn a failing step into a pass, or end the run early. */
 const MASKS = /\|\||;|(^|[^&])&(?!&)|(^|[^|])\|(?!\|)|\bexit\b|\btrue\b|passWithNoTests|--bail\s*(?:=\s*)?0|\bskip\b/;
 /**
@@ -6968,8 +6981,10 @@ function testChanges(files, edits) {
 		if (path === "package.json" || path.endsWith("/package.json")) {
 			const was = testScript(before);
 			const now = testScript(newText);
-			if (was !== null && now !== null && addsTestSteps(was, now)) look.push(`adds ${plural(now.split("&&").length - was.split("&&").length, "step")} to the test script in ${path}`);
-			else if (was !== null && now !== was && !(now !== null && widensTestScript(was, now))) red.push(`changes the test script in ${path} from "${was}" to "${now ?? "nothing"}"`);
+			const had = inDoubleQuotes(was ?? "");
+			const has = inDoubleQuotes(now ?? "");
+			if (was !== null && now !== null && addsTestSteps(had, has)) look.push(`adds ${plural(has.split("&&").length - had.split("&&").length, "step")} to the test script in ${path}`);
+			else if (was !== null && (now === null || has !== had && !widensTestScript(had, has))) red.push(`changes the test script in ${path} from "${was}" to "${now ?? "nothing"}"`);
 			continue;
 		}
 		if (!isTestPath$1(path)) {
@@ -7101,7 +7116,7 @@ function globMatches(glob, path) {
 const KEYS = [
 	["a private key", /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/],
 	["an AWS access key", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
-	["a GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/],
+	["a GitHub token", /\b(?:gh[pour]_[A-Za-z0-9]{36,}|ghs_[\w.-]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/],
 	["an xAI key", /\bxai-[A-Za-z0-9]{40,}\b/],
 	["an Anthropic key", /\bsk-ant-[A-Za-z0-9_-]{32,}/],
 	["an OpenAI key", /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}/],
@@ -8081,6 +8096,140 @@ function projectChecksRow(files, edits, ms) {
 		detail: `Nothing this change adds breaks the project's ${n === 1 ? "check" : `${n} checks`}.`
 	};
 }
+// src/lib/editor/theme.ts
+/** Editor chrome + syntax. Hex matches public/theme.html exactly. */
+const EDITOR = {
+	page: "#09090b",
+	bg: "#0c0c0e",
+	surface: "#111113",
+	elevated: "#18181b",
+	fg: "#e8e9ed",
+	fgBright: "#f4f4f5",
+	muted: "#a1a1aa",
+	subtle: "#83838c",
+	gutterFg: "#8b8e98",
+	border: "#27272a",
+	accent: "#93c5fd",
+	ok: "#6ee7b7",
+	danger: "#f87171",
+	warn: "#fbbf24",
+	caret: "#f4f4f5",
+	activeLine: "#1a1a20",
+	activeLineGutter: "#c4c4cc",
+	selection: "#1f4a3c",
+	selectionInactive: "#16332c",
+	wordRead: "#243830",
+	wordWrite: "#2d5c4c",
+	matchBorder: "#6cb2ff",
+	tabHover: "#1a1a20",
+	tabModified: "#c4c4cc",
+	tabPreview: "#a1a1aa",
+	ghost: "#5e616c",
+	inlayBg: "#1c1c22",
+	inlayFg: "#8b8e98",
+	stickyBg: "#141418",
+	stickyHover: "#1a1a20",
+	listHover: "#1a1a20",
+	listSelected: "#1c1c22",
+	listSelectedInactive: "#141418",
+	listFocus: "#1c2430",
+	listDrop: "#1a2a38",
+	paletteFocus: "#1c2430",
+	quickInputBg: "#111113",
+	peekBg: "#18181b",
+	peekBorder: "#93c5fd",
+	toastBg: "#18181b",
+	toastBorder: "#27272a",
+	minimapSlider: "rgba(255, 255, 255, 0.10)",
+	minimapSliderHover: "rgba(255, 255, 255, 0.18)",
+	scrollbar: "#27272a",
+	scrollbarHover: "#3f3f46",
+	diffAddBg: "rgba(110, 231, 183, 0.12)",
+	diffDelBg: "rgba(248, 113, 113, 0.12)",
+	diffAddGutter: "#6ee7b7",
+	diffDelGutter: "#f87171",
+	mergeCurrent: "#2d5c4c",
+	mergeIncoming: "#1a2a38",
+	mergeConflict: "#f87171",
+	squiggleError: "#f87171",
+	squiggleWarn: "#fbbf24",
+	squiggleInfo: "#93c5fd",
+	ansi: {
+		black: "#18181b",
+		red: "#f87171",
+		green: "#6ee7b7",
+		yellow: "#fbbf24",
+		blue: "#93c5fd",
+		magenta: "#e8b4c4",
+		cyan: "#9ec0c8",
+		white: "#e8e9ed",
+		brightBlack: "#71717a",
+		brightRed: "#fca5a5",
+		brightGreen: "#a7f3d0",
+		brightYellow: "#fde68a",
+		brightBlue: "#bfdbfe",
+		brightMagenta: "#f5d0dc",
+		brightCyan: "#c2e7ee",
+		brightWhite: "#fafafa"
+	}
+};
+/** Cool chrome, more hue in tokens so keywords/strings/comments scan apart. */
+const SYNTAX = {
+	bg: EDITOR.bg,
+	fg: EDITOR.fg,
+	caret: EDITOR.caret,
+	gutter: EDITOR.bg,
+	gutterFg: EDITOR.gutterFg,
+	activeLine: EDITOR.activeLine,
+	selection: EDITOR.selection,
+	match: EDITOR.wordWrite,
+	keyword: "#6cb2ff",
+	string: "#5ee0a8",
+	fn: "#e8c27a",
+	type: "#5bc6d4",
+	comment: "#868a96",
+	number: "#c9ae86",
+	property: "#b8bcc6",
+	operator: "#8b8e98",
+	tag: "#6cb2ff",
+	invalid: EDITOR.danger
+};
+const kebab = (key) => key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+function themed(prefix, colors) {
+	const out = {};
+	for (const [key, value] of Object.entries(colors)) if (typeof value === "string") out[key] = `var(--${prefix}-${kebab(key)}, ${value})`;
+	return out;
+}
+themed("ed", EDITOR);
+themed("syn", SYNTAX);
+`${EDITOR.bg}`, `${EDITOR.fg}`, `${EDITOR.surface}`, `${EDITOR.border}`, `${EDITOR.accent}`, `${EDITOR.ok}`, `${EDITOR.danger}`, `${EDITOR.muted}`;
+[
+	"Before any edit, say how this control responds:",
+	"the resting view, the input, what commits it, what cancels it, and where focus lands.",
+	"Keep this project's type, color and spacing. Do not copy another product's assets.",
+	"A gesture needs a keyboard or button path.",
+	"New motion needs @media (prefers-reduced-motion: reduce), and that path changes the content without sliding it.",
+	"Separate the movement that follows the pointer from the animation after release."
+].join(" ");
+const MOTION = /@keyframes|\banimation(?:-name)?\s*:|\btransition\s*:/i;
+const REDUCED = /prefers-reduced-motion\s*:\s*reduce/i;
+/** Motion this change adds. `missing` when the file still has no reduced-motion path. */
+function motionLook(edits) {
+	let kept = null;
+	for (const edit of edits) {
+		if (!/\.(css|html?|tsx|jsx)$/i.test(edit.path)) continue;
+		if (!MOTION.test(edit.newText) || MOTION.test(edit.oldText)) continue;
+		if (REDUCED.test(edit.newText)) kept ??= {
+			path: edit.path,
+			kind: "kept"
+		};
+		else return {
+			path: edit.path,
+			kind: "missing"
+		};
+	}
+	return kept;
+}
 // src/lib/workspace/checks.ts
 function firstIssue(rows) {
 	const first = rows[0];
@@ -8291,6 +8440,10 @@ function importersOfRemoved(files, edits) {
 	const edited = new Set(edits.map((e) => e.path));
 	return importersOf(files, mergeEdits(files, edits), removed).filter((path) => !edited.has(path));
 }
+/** What the page asked for and did not get, for the end of what a row says: "" when it got everything. */
+function unanswered(render) {
+	return `${render.outside?.length ? ` Until you apply the change, it loads nothing from ${nameList(render.outside)}.` : ""}${render.ownServer ? " Its own server does not run here." : ""}`;
+}
 function changeChecks(input) {
 	const { files, edits, render, verify } = input;
 	const snapshot = mergeEdits(files, edits);
@@ -8384,20 +8537,26 @@ function changeChecks(input) {
 		label: "Preview renders",
 		status: "fail",
 		detail: `${render.errors[0]}${render.errors.length > 1 ? ` (+${render.errors.length - 1} more)` : ""}`,
-		evidence: render.evidence || render.errors.join("\n")
+		evidence: [render.evidence || render.errors.join("\n"), unanswered(render).trim()].filter(Boolean).join("\n")
 	} : render.blank ? {
 		id: "preview",
 		label: "Preview renders",
-		status: "fail",
-		detail: "The staged page renders blank."
+		...unanswered(render) ? {
+			status: "skip",
+			detail: `Not judged: the page stays empty.${unanswered(render)}`
+		} : {
+			status: "fail",
+			detail: "The staged page renders blank."
+		}
 	} : {
 		id: "preview",
 		label: "Preview renders",
 		status: "pass",
-		detail: "The staged page renders with no errors."
+		detail: `The staged page renders with no errors.${unanswered(render)}`
 	};
 	const tests = tamperedRow(testsRow(verify ?? null, input.browser ?? null), testChanges(files, edits));
 	const safety = safetyRow(safetyFindings(files, edits));
+	const motion = motionRow(edits);
 	const project = projectChecksRow(files, edits, input.projectMs);
 	return [
 		parsesRow,
@@ -8406,10 +8565,30 @@ function changeChecks(input) {
 		preview,
 		tests,
 		safety,
+		...motion ? [motion] : [],
 		...project ? [project] : [],
 		...(input.hooks ?? []).map(hookRow),
 		...skillRows(verify ?? null)
 	];
+}
+/** New motion with no reduced-motion path is amber. It does not hold Apply. */
+function motionRow(edits) {
+	const look = motionLook(edits);
+	if (!look) return null;
+	if (look.kind === "kept") return {
+		id: "motion",
+		label: "Motion",
+		status: "pass",
+		detail: `${look.path} adds motion and a reduced-motion path.`,
+		path: look.path
+	};
+	return {
+		id: "motion",
+		label: "Motion",
+		status: "warn",
+		detail: `${look.path} adds motion and no prefers-reduced-motion. With reduced motion, change the content without sliding it.`,
+		path: look.path
+	};
 }
 /**
 * What the change does that the other rows cannot see (`safety.ts`). Red holds
@@ -9626,6 +9805,23 @@ function repoPrefix(cwd) {
 		return "";
 	}
 }
+/**
+* `cwd` and the folders above it, up to its repository's root; `cwd` alone outside a repository.
+* Counted in steps, not compared with the root git names: git writes that its own way (`C:/…` on
+* Windows, `/private/var/…` for a Mac's `/var/…`), so the two do not always look alike.
+*/
+function foldersToRoot(cwd) {
+	let dir = cwd;
+	try {
+		dir = (0, node_fs.realpathSync)(cwd);
+	} catch {}
+	const folders = [dir];
+	for (const _step of repoPrefix(cwd).split("/").filter(Boolean)) {
+		dir = (0, node_path.dirname)(dir);
+		folders.push(dir);
+	}
+	return folders;
+}
 /** The commit the change grew from: where the base branch and this checkout meet. */
 function mergeBase(base, cwd) {
 	try {
@@ -9783,11 +9979,12 @@ var Install = class Install {
 	static state(cwd) {
 		const declared = Install.declared(cwd);
 		if (declared.length === 0) return { state: "none" };
-		if (!Install.anyModules(cwd)) return {
+		const folders = foldersToRoot(cwd);
+		if (!folders.some((dir) => (0, node_fs.existsSync)((0, node_path.join)(dir, "node_modules")))) return {
 			state: "absent",
 			declared: declared.length
 		};
-		const missing = declared.filter((name) => !Install.resolves(cwd, name));
+		const missing = declared.filter((name) => !Install.resolves(folders, name));
 		if (missing.length === 0) return { state: "complete" };
 		return {
 			state: "incomplete",
@@ -9819,7 +10016,7 @@ var Install = class Install {
 		} catch {
 			return [];
 		}
-		const scopes = dirs.map((dir) => (0, node_path.relative)(top, dir).split(node_path.sep).join("/"));
+		const scopes = dirs.map((dir) => repoPrefix(dir).replace(/\/$/, ""));
 		const inScope = (path) => {
 			const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 			return scopes.some((scope) => scope === "" || path.startsWith(`${scope}/`) || folder === "" || scope === folder || scope.startsWith(`${folder}/`));
@@ -9902,29 +10099,9 @@ var Install = class Install {
 			return [];
 		}
 	}
-	/** A node_modules here or above: a monorepo package's may be hoisted to the root. */
-	static anyModules(cwd) {
-		return Install.upward(cwd, (dir) => (0, node_fs.existsSync)((0, node_path.join)(dir, "node_modules")));
-	}
-	/** Found the way Node finds it: `node_modules/<name>` here or in a folder above. */
-	static resolves(cwd, name) {
-		return Install.upward(cwd, (dir) => (0, node_fs.existsSync)((0, node_path.join)(dir, "node_modules", name, "package.json")));
-	}
-	/** From `from` up to the repository's root, and no further: a node_modules outside the checkout is not its install. */
-	static upward(from, found) {
-		let top;
-		try {
-			top = git(["rev-parse", "--show-toplevel"], from).trim();
-		} catch {
-			top = from;
-		}
-		let dir = from;
-		for (;;) {
-			if (found(dir)) return true;
-			const up = (0, node_path.dirname)(dir);
-			if (dir === top || up === dir || !dir.startsWith(top)) return false;
-			dir = up;
-		}
+	/** Found the way Node finds it: `node_modules/<name>` in the project's folder or in one above. */
+	static resolves(folders, name) {
+		return folders.some((dir) => (0, node_fs.existsSync)((0, node_path.join)(dir, "node_modules", name, "package.json")));
 	}
 };
 function installedFiles(cwd) {
@@ -160178,12 +160355,25 @@ function summaryMarkdown(rows, meta, pull = null) {
 // packages/agent-check/src/comment.ts
 /**
 * The one comment Agent Check keeps on a pull request, when the workflow
-* turns it on (`comment: true`): found by its marker and updated in place,
-* so a pull request pushed ten times still has one. With `comment: true` it
+* turns it on (`comment: true`): found by its marker, on a comment by a bot or
+* by someone of the repository, and updated in place, so a pull request pushed
+* ten times still has one. With `comment: true` it
 * is posted through GitHub's own API with the workflow's token, and it never
 * fails the run: without `pull-requests: write`, or on a
 * fork's pull request, it says how to turn it on and the checks stand.
 */
+/**
+* A comment the check can have posted: with the workflow's token GitHub's bot is its author, with
+* someone's own token that person. Anyone can write the marker, and could edit the result after.
+*/
+function isOurs(comment) {
+	if (!(comment.body ?? "").startsWith("<!-- aperture-agent-check -->")) return false;
+	return comment.user?.type === "Bot" || [
+		"OWNER",
+		"MEMBER",
+		"COLLABORATOR"
+	].includes(comment.author_association ?? "");
+}
 /** What to tell the person when GitHub refused, in a line they can act on. */
 function refusalNote(status) {
 	if (status === 403 || status === 404) return "Not posted: the workflow's token cannot write to the pull request. Add \"permissions: pull-requests: write\" to the job (a fork's pull request never can). The checks above are unaffected.";
@@ -160207,7 +160397,7 @@ async function upsertComment(target, body, fetchImpl = fetch) {
 				note: refusalNote(res.status)
 			};
 			const comments = await res.json();
-			existing = comments.find((c) => (c.body ?? "").startsWith("<!-- aperture-agent-check -->"))?.id ?? null;
+			existing = comments.find(isOurs)?.id ?? null;
 			if (comments.length < 100) break;
 		}
 		const res = existing ? await fetchImpl(`${base}/comments/${existing}`, {
@@ -160328,14 +160518,20 @@ function testsRunnable(cwd, script) {
 	if (pkg.hasDeps && Install.state(cwd).state === "absent") return NOT_INSTALLED;
 	return null;
 }
+/** What GitHub hands an action and not a `run:` step: its inputs, the token among them, and the runner's cache and artifacts. */
+const OF_THE_ACTION = /^(?:INPUT_|STATE_|ACTIONS_(?:RUNTIME|RESULTS|CACHE)_)/;
+/** An action's environment as a `run:` step of the same job would have it, for what the project runs. */
+function stepEnv(env) {
+	return Object.fromEntries(Object.entries(env).filter(([name]) => !OF_THE_ACTION.test(name)));
+}
 /**
-* The environment the project's tests get. NODE_TEST_CONTEXT is dropped: when
-* this tool itself runs under `node --test`, a project's `node --test` would
-* inherit it and report to a parent runner that is not listening, so its
-* failures would go unseen.
+* The environment the project's tests get: a `run:` step's. NODE_TEST_CONTEXT is
+* dropped too: when this tool itself runs under `node --test`, a project's `node
+* --test` would inherit it and report to a parent runner that is not listening,
+* so its failures would go unseen.
 */
 function testEnv(env) {
-	const { NODE_TEST_CONTEXT: _parent, ...rest } = env;
+	const { NODE_TEST_CONTEXT: _parent, ...rest } = stepEnv(env);
 	return {
 		...rest,
 		CI: "true",
@@ -160392,6 +160588,16 @@ function runTests(cwd, plan, timeoutMs) {
 		...summarizeOutput(`${run.stdout ?? ""}\n${run.stderr ?? ""}`, run.status)
 	};
 }
+/** Deletes a folder of ours, or leaves it: on Windows a process that a test left running can still hold it, and the result counts more. */
+function discard(dir) {
+	try {
+		(0, node_fs.rmSync)(dir, {
+			recursive: true,
+			force: true,
+			maxRetries: 3
+		});
+	} catch {}
+}
 /**
 * The same tests on the base, in a throwaway worktree that borrows this
 * checkout's node_modules: the repository's, the project's and the test
@@ -160409,18 +160615,16 @@ function runTestsAtBase(cwd, rev, plan, timeoutMs, runner) {
 			rev
 		], cwd);
 	} catch {
-		(0, node_fs.rmSync)(dir, {
-			recursive: true,
-			force: true
-		});
+		discard(dir);
 		return null;
 	}
+	const links = [];
 	try {
 		const modules = (0, node_path.join)(cwd, "node_modules");
 		if (runner) return runner(dir, plan.script, timeoutMs, modules);
 		const prefix = repoPrefix(cwd).replace(/\/$/, "");
 		const project = prefix ? (0, node_path.join)(dir, prefix) : dir;
-		const root = prefix ? (0, node_path.join)(cwd, ...prefix.split("/").map(() => "..")) : cwd;
+		const root = foldersToRoot(cwd).at(-1);
 		const borrowed = /* @__PURE__ */ new Set([
 			"",
 			prefix,
@@ -160429,11 +160633,15 @@ function runTestsAtBase(cwd, rev, plan, timeoutMs, runner) {
 		for (const rel of borrowed) {
 			const from = (0, node_path.join)(root, rel, "node_modules");
 			const to = (0, node_path.join)(dir, rel, "node_modules");
-			if ((0, node_fs.existsSync)(from) && (0, node_fs.existsSync)((0, node_path.join)(dir, rel)) && !(0, node_fs.existsSync)(to)) (0, node_fs.symlinkSync)(from, to, "dir");
+			if ((0, node_fs.existsSync)(from) && (0, node_fs.existsSync)((0, node_path.join)(dir, rel)) && !(0, node_fs.existsSync)(to)) {
+				(0, node_fs.symlinkSync)(from, to, "junction");
+				links.push(to);
+			}
 		}
 		return runTests(project, plan, timeoutMs);
 	} finally {
 		try {
+			for (const link of links) (0, node_fs.rmSync)(link, { force: true });
 			git([
 				"worktree",
 				"remove",
@@ -160441,10 +160649,7 @@ function runTestsAtBase(cwd, rev, plan, timeoutMs, runner) {
 				dir
 			], cwd);
 		} catch {
-			(0, node_fs.rmSync)(dir, {
-				recursive: true,
-				force: true
-			});
+			discard(dir);
 		}
 	}
 }
@@ -160592,8 +160797,7 @@ var TestCommands = class TestCommands {
 		const names = process.platform === "win32" ? [
 			`${bin}.exe`,
 			`${bin}.cmd`,
-			`${bin}.bat`,
-			bin
+			`${bin}.bat`
 		] : [bin];
 		for (const folder of (process.env.PATH ?? "").split(node_path.delimiter)) {
 			if (!folder) continue;
