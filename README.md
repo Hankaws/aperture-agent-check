@@ -177,3 +177,5 @@ With `check-registry` on (the default), the action looks up each newly added pac
 These are the checks the [Aperture benchmark](https://aperturesais.grok.me/benchmark) measures on 48 edits an agent might make. With the tests run, they stop 27 of the 27 mistakes a check can see. Without running anything, 20 of the 33 bad edits. 1 of the 15 correct edits is flagged.
 
 The source is in [Hankaws/aperture](https://github.com/Hankaws/aperture/tree/main/packages/agent-check); `dist/` here is built from it.
+
+A line to be replaced by the build.
