@@ -8263,15 +8263,23 @@ var ContractDiff = class ContractDiff {
 	/** Compare every edited non-test code file before and after for narrowed value sets. */
 	static findings(edits) {
 		const out = [];
+		const context = { files: edits.filter((edit) => CODE_PATH.test(edit.path) && !isTestPath$1(edit.path) && !edit.deleted && !edit.trimmed && Boolean(edit.newText) && edit.oldText !== edit.newText) };
 		for (const edit of edits) {
 			if (!CODE_PATH.test(edit.path) || isTestPath$1(edit.path)) continue;
 			if (!edit.oldText || !edit.newText || edit.oldText === edit.newText) continue;
-			out.push(...ContractDiff.compareFile(edit.path, edit.oldText, edit.newText));
+			out.push(...ContractDiff.compare(edit.path, edit.oldText, edit.newText, context));
 		}
 		return out;
 	}
 	/** Compare one file's before and after source text. */
 	static compareFile(path, oldText, newText) {
+		return ContractDiff.compare(path, oldText, newText, { files: [{
+			path,
+			oldText,
+			newText
+		}] });
+	}
+	static compare(path, oldText, newText, context) {
 		const before = ContractDiff.groupByKey(ContractDiff.extract(oldText));
 		const after = ContractDiff.groupByKey(ContractDiff.extract(newText));
 		const out = [];
@@ -8284,7 +8292,12 @@ var ContractDiff = class ContractDiff {
 				const next = afterList[i];
 				if (prev.values.size < 2 || next.values.size < 1 || next.values.size >= prev.values.size) continue;
 				if (![...next.values].every((v) => prev.values.has(v))) continue;
-				const dropped = [...prev.values].filter((v) => !next.values.has(v));
+				let dropped = [...prev.values].filter((v) => !next.values.has(v));
+				if (next.key.startsWith("collection:") || next.key.startsWith("includes:")) {
+					context.moved ??= ContractDiff.relocations(context.files);
+					const moved = context.moved.filter((to) => !(to.path === path && to.key === key && to.index === i) && ContractDiff.continuesList(path, next, to, context.files));
+					dropped = dropped.filter((value) => !moved.some((to) => to.values.has(value)));
+				}
 				if (dropped.length === 0) continue;
 				const dedupeKey = `${path}|${next.line}|${next.subject}|${dropped.join(",")}`;
 				if (seen.has(dedupeKey)) continue;
@@ -8300,6 +8313,81 @@ var ContractDiff = class ContractDiff {
 			}
 		}
 		return out;
+	}
+	/** Only values newly added in this change count as moved; pre-existing lists do not. */
+	static relocations(files) {
+		const out = [];
+		const lists = (text) => {
+			const clean = ContractDiff.stripComments(text ?? "");
+			return ContractDiff.groupByKey([...ContractDiff.extractIncludes(clean), ...ContractDiff.extractCollections(clean)]);
+		};
+		for (const file of files) {
+			const before = lists(file.oldText);
+			for (const [key, afterList] of lists(file.newText)) {
+				const beforeList = before.get(key) ?? [];
+				for (let index = 0; index < afterList.length; index++) {
+					const item = afterList[index];
+					const previous = beforeList.length === afterList.length ? beforeList[index].values : new Set(beforeList.flatMap((set) => [...set.values]));
+					const values = new Set([...item.values].filter((value) => !previous.has(value)));
+					if (values.size > 0) out.push({
+						path: file.path,
+						key,
+						index,
+						subject: item.subject,
+						values
+					});
+				}
+			}
+		}
+		return out;
+	}
+	static continuesList(path, from, to, files) {
+		const toNamed = to.key.startsWith("collection:");
+		const fromNamed = from.key.startsWith("collection:");
+		if (toNamed && ContractDiff.isNegativeList(to.subject) && !(fromNamed && ContractDiff.isNegativeList(from.subject))) return false;
+		if (!fromNamed && !toNamed) {
+			if (from.subject !== to.subject) return false;
+		} else if (fromNamed !== toNamed) {
+			const inline = fromNamed ? to : from;
+			const named = fromNamed ? from : to;
+			if (!files.some((file) => {
+				const text = ContractDiff.stripComments(file.newText ?? "");
+				return new RegExp(`(?<![\\w$.])${ContractDiff.escape(named.subject)}\\s*\\.\\s*(?:includes|has)\\s*\\(\\s*${ContractDiff.escape(inline.subject)}\\s*\\)`).test(text);
+			})) return false;
+		}
+		if (to.path === path) return true;
+		if (!toNamed) return false;
+		const source = files.find((file) => file.path === path);
+		if (source && ContractDiff.references(source.newText, to.subject)) return true;
+		return fromNamed && files.some((file) => ContractDiff.references(file.newText, from.subject) && ContractDiff.references(file.newText, to.subject));
+	}
+	static isNegativeList(name) {
+		const negative = [
+			"blocked",
+			"blocklist",
+			"blacklist",
+			"deny",
+			"denied",
+			"denylist",
+			"forbidden",
+			"banned",
+			"disallowed",
+			"excluded",
+			"exclude",
+			"removed",
+			"deprecated",
+			"unsupported",
+			"invalid",
+			"rejected",
+			"disabled"
+		];
+		return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((word) => negative.includes(word));
+	}
+	static escape(text) {
+		return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	}
+	static references(text, name) {
+		return (ContractDiff.stripComments(text ?? "").match(/[A-Za-z_$][\w$]*/g) ?? []).includes(name);
 	}
 	static groupByKey(sets) {
 		const map = /* @__PURE__ */ new Map();
@@ -10634,7 +10722,7 @@ function installedFiles(cwd) {
 * (the DOM library's iterable `NodeListOf`), and one on 5 checked with 6 would go red on options 6
 * deprecated: so the project's own version decides.
 *
-* In the action and the npm package, 6.0 sits beside the bundle (`ts6/typescript.js` and its
+* In the action and the npm package, 6.0 sits beside the bundle (`ts6/typescript.cjs` and its
 * libraries in `lib6/`) and is only read when a project needs it. From source it is the local
 * `aperture-typescript6` package (packages/agent-check/ts6), which installs it out of the root so
 * the repository's own `tsc` stays 5.9.
@@ -160189,18 +160277,31 @@ function sixLibDir() {
 	const inside = (0, node_module.createRequire)(load().resolve(SIX));
 	return (0, node_path.dirname)(inside.resolve("typescript/lib/lib.d.ts"));
 }
+/** Resolves the compiler APIs from CommonJS modules and their default-export wrappers. */
+var CompilerModules = class {
+	static resolve(module) {
+		let current = module;
+		const seen = /* @__PURE__ */ new Set();
+		while (current !== null && (typeof current === "object" || typeof current === "function") && !seen.has(current)) {
+			seen.add(current);
+			const candidate = current;
+			if (typeof candidate.version === "string" && typeof candidate.parseConfigFileTextToJson === "function" && typeof candidate.createProgram === "function" && typeof candidate.createSourceFile === "function") return current;
+			current = candidate.default;
+		}
+		return null;
+	}
+};
 /** TypeScript 6.0, or null when this build does not carry it. */
 function typescriptSix() {
 	if (six !== void 0) return six;
 	try {
-		const local = (0, node_path.join)(hereDir(), "ts6", "typescript.js");
-		const mod = load()((0, node_fs.existsSync)(local) ? local : SIX);
-		const ts6 = mod.default ?? mod;
-		six = {
+		const local = (0, node_path.join)(hereDir(), "ts6", "typescript.cjs");
+		const ts6 = CompilerModules.resolve(load()((0, node_fs.existsSync)(local) ? local : SIX));
+		six = ts6 ? {
 			ts: ts6,
 			readLib: libReaderFrom("lib6", sixLibDir),
 			version: ts6.version
-		};
+		} : null;
 	} catch {
 		six = null;
 	}
