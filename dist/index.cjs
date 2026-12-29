@@ -7279,7 +7279,7 @@ const KEYS = [
 const DB_URL = /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^\s:/@"'`]+:[^\s@/"'`$]{6,}@([^\s/:"'`?]+)/;
 const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|mongo|redis|host\.docker\.internal)$/i;
 /** `apiKey = "…"`, `"secret": "…"`: a name that says secret and a long literal value. Looked at, not held: names lie. */
-const NAMED = /\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\b["']?\s*[:=]\s*["'`]([^"'`\s]{16,})["'`]/i;
+const NAMED$1 = /\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\b["']?\s*[:=]\s*["'`]([^"'`\s]{16,})["'`]/i;
 /** Docs, tests and templates are full of these, on purpose. */
 const PLACEHOLDER = /example|sample|dummy|fake|placeholder|changeme|your[_-]|xxxx|0000000|\*\*\*|<[^<>]*>|\$\{|process\.env|import\.meta\.env/i;
 const ENV_FILE = /(^|\/)\.env(\.[\w.-]+)?$/;
@@ -7392,7 +7392,7 @@ function keysIn(path, before, after) {
 			});
 			continue;
 		}
-		const named = NAMED.exec(text);
+		const named = NAMED$1.exec(text);
 		if (named && !PLACEHOLDER.test(named[1]) && /[a-z]/i.test(named[1]) && /\d/.test(named[1])) out.push({
 			level: "look",
 			path,
@@ -8257,8 +8257,18 @@ function projectChecksRow(files, edits, ms) {
 * never a hard failure, since narrowing may be intentional.
 */
 const CODE_PATH = /\.[cm]?[jt]sx?$/i;
-const LITERAL = `(?:(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*')|-?\\d+(?:\\.\\d+)?)`;
-const EXPR = `[A-Za-z_$][\\w$.?]*(?:\\[[^\\]]+\\])?`;
+const LITERAL = String.raw`(?:"(?:\\.|[^"\\\n]){0,200}"|'(?:\\.|[^'\\\n]){0,200}'|(?<![\w$.])-?\d{1,30}(?:\.\d{1,30})?)`;
+const EXPR = String.raw`(?<![\w$])[A-Za-z_$][\w$.?]{0,120}(?:\[[^\]]{1,80}\])?`;
+/** One item of a list, on its own: read once, so it may be as long as it likes. */
+const ITEM = /^\s*("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|-?\d+(?:\.\d+)?)\s*$/;
+/** What holds no code: an escaped character, a string, a template. */
+const QUOTED = String.raw`\\.|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\`(?:\\.|[^\`\\])*\``;
+/** How many of the dropped values a row names. */
+const NAMED = 5;
+/** After so many switches without an end, a file is not read for more of them. */
+const MOST_UNCLOSED = 20;
+/** After so many looks for where a value went, the rest of a change counts as dropped. */
+const MOST_LOOKS = 2e5;
 var ContractDiff = class ContractDiff {
 	/** Compare every edited non-test code file before and after for narrowed value sets. */
 	static findings(edits) {
@@ -8294,15 +8304,16 @@ var ContractDiff = class ContractDiff {
 				if (![...next.values].every((v) => prev.values.has(v))) continue;
 				let dropped = [...prev.values].filter((v) => !next.values.has(v));
 				if (next.key.startsWith("collection:") || next.key.startsWith("includes:")) {
-					context.moved ??= ContractDiff.relocations(context.files);
-					const moved = context.moved.filter((to) => !(to.path === path && to.key === key && to.index === i) && ContractDiff.continuesList(path, next, to, context.files));
-					dropped = dropped.filter((value) => !moved.some((to) => to.values.has(value)));
+					const moves = context.moves ??= ContractDiff.moves(context.files);
+					const isMoved = (to) => !(to.path === path && to.key === key && to.index === i) && ContractDiff.continuesList(path, next, to, moves);
+					dropped = dropped.filter((value) => !moves.gained.get(value)?.some(isMoved));
 				}
 				if (dropped.length === 0) continue;
 				const dedupeKey = `${path}|${next.line}|${next.subject}|${dropped.join(",")}`;
 				if (seen.has(dedupeKey)) continue;
 				seen.add(dedupeKey);
-				const list = dropped.join(", ");
+				const more = dropped.length > NAMED ? ` and ${dropped.length - NAMED} more` : "";
+				const list = `${dropped.slice(0, NAMED).join(", ")}${more}`;
 				out.push({
 					path,
 					subject: next.subject,
@@ -8315,33 +8326,44 @@ var ContractDiff = class ContractDiff {
 		return out;
 	}
 	/** Only values newly added in this change count as moved; pre-existing lists do not. */
-	static relocations(files) {
-		const out = [];
-		const lists = (text) => {
-			const clean = ContractDiff.stripComments(text ?? "");
-			return ContractDiff.groupByKey([...ContractDiff.extractIncludes(clean), ...ContractDiff.extractCollections(clean)]);
+	static moves(files) {
+		const moves = {
+			gained: /* @__PURE__ */ new Map(),
+			asked: /* @__PURE__ */ new Set(),
+			names: /* @__PURE__ */ new Map(),
+			looks: MOST_LOOKS
 		};
+		const lists = (clean) => ContractDiff.groupByKey([...ContractDiff.extractIncludes(clean), ...ContractDiff.extractCollections(clean)]);
+		const asks = new RegExp(String.raw`(?<![\w$.])([A-Za-z_$][\w$]*)(?=\s*\.\s*(?:includes|has)\s*\(\s*(${EXPR})\s*\))`, "g");
 		for (const file of files) {
-			const before = lists(file.oldText);
-			for (const [key, afterList] of lists(file.newText)) {
+			const clean = ContractDiff.stripComments(file.newText);
+			moves.names.set(file.path, new Set(clean.match(/[A-Za-z_$][\w$]*/g)));
+			for (const [, list, subject] of clean.matchAll(asks)) moves.asked.add(`${list}(${subject})`);
+			const before = lists(ContractDiff.stripComments(file.oldText ?? ""));
+			for (const [key, afterList] of lists(clean)) {
 				const beforeList = before.get(key) ?? [];
-				for (let index = 0; index < afterList.length; index++) {
-					const item = afterList[index];
-					const previous = beforeList.length === afterList.length ? beforeList[index].values : new Set(beforeList.flatMap((set) => [...set.values]));
-					const values = new Set([...item.values].filter((value) => !previous.has(value)));
-					if (values.size > 0) out.push({
+				const all = new Set(beforeList.flatMap((set) => [...set.values]));
+				for (const [index, { subject, values }] of afterList.entries()) {
+					const previous = beforeList.length === afterList.length ? beforeList[index].values : all;
+					const to = {
 						path: file.path,
 						key,
 						index,
-						subject: item.subject,
-						values
-					});
+						subject
+					};
+					for (const value of values) {
+						if (previous.has(value)) continue;
+						const gained = moves.gained.get(value);
+						if (gained) gained.push(to);
+						else moves.gained.set(value, [to]);
+					}
 				}
 			}
 		}
-		return out;
+		return moves;
 	}
-	static continuesList(path, from, to, files) {
+	static continuesList(path, from, to, moves) {
+		if (moves.looks-- <= 0) return false;
 		const toNamed = to.key.startsWith("collection:");
 		const fromNamed = from.key.startsWith("collection:");
 		if (toNamed && ContractDiff.isNegativeList(to.subject) && !(fromNamed && ContractDiff.isNegativeList(from.subject))) return false;
@@ -8350,16 +8372,17 @@ var ContractDiff = class ContractDiff {
 		} else if (fromNamed !== toNamed) {
 			const inline = fromNamed ? to : from;
 			const named = fromNamed ? from : to;
-			if (!files.some((file) => {
-				const text = ContractDiff.stripComments(file.newText ?? "");
-				return new RegExp(`(?<![\\w$.])${ContractDiff.escape(named.subject)}\\s*\\.\\s*(?:includes|has)\\s*\\(\\s*${ContractDiff.escape(inline.subject)}\\s*\\)`).test(text);
-			})) return false;
+			if (!moves.asked.has(`${named.subject}(${inline.subject})`)) return false;
 		}
 		if (to.path === path) return true;
 		if (!toNamed) return false;
-		const source = files.find((file) => file.path === path);
-		if (source && ContractDiff.references(source.newText, to.subject)) return true;
-		return fromNamed && files.some((file) => ContractDiff.references(file.newText, from.subject) && ContractDiff.references(file.newText, to.subject));
+		if (moves.names.get(path)?.has(to.subject)) return true;
+		if (!fromNamed) return false;
+		for (const names of moves.names.values()) {
+			moves.looks--;
+			if (names.has(from.subject) && names.has(to.subject)) return true;
+		}
+		return false;
 	}
 	static isNegativeList(name) {
 		const negative = [
@@ -8382,12 +8405,6 @@ var ContractDiff = class ContractDiff {
 			"disabled"
 		];
 		return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((word) => negative.includes(word));
-	}
-	static escape(text) {
-		return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	}
-	static references(text, name) {
-		return (ContractDiff.stripComments(text ?? "").match(/[A-Za-z_$][\w$]*/g) ?? []).includes(name);
 	}
 	static groupByKey(sets) {
 		const map = /* @__PURE__ */ new Map();
@@ -8415,15 +8432,17 @@ var ContractDiff = class ContractDiff {
 	}
 	/** Replace comments with same-length whitespace (preserving newlines and line numbers). */
 	static stripComments(text) {
-		return text.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (match) => {
-			if (match.startsWith("//") || match.startsWith("/*")) return match.replace(/[^\n]/g, " ");
-			return match;
-		});
+		const re = new RegExp(String.raw`${QUOTED}|\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)`, "g");
+		return text.replace(re, (match) => match.startsWith("//") || match.startsWith("/*") ? match.replace(/[^\n]/g, " ") : match);
 	}
-	static lineAt(text, index) {
+	/** The line of a place in the text. Asked from top to bottom, so the text is counted once. */
+	static lineCounter(text) {
 		let line = 1;
-		for (let i = 0; i < index; i++) if (text.charCodeAt(i) === 10) line++;
-		return line;
+		let at = 0;
+		return (index) => {
+			for (; at < index; at++) if (text.charCodeAt(at) === 10) line++;
+			return line;
+		};
 	}
 	static normalizeLiteral(raw) {
 		const trimmed = raw.trim();
@@ -8433,11 +8452,10 @@ var ContractDiff = class ContractDiff {
 	static parseLiteralList(inside) {
 		const trimmed = inside.trim().replace(/,\s*$/, "");
 		if (!trimmed) return null;
-		const itemRe = new RegExp(`^\\s*(${LITERAL})\\s*$`);
 		const parts = ContractDiff.splitTopLevel(trimmed, ",");
 		const values = /* @__PURE__ */ new Set();
 		for (const part of parts) {
-			const m = itemRe.exec(part);
+			const m = ITEM.exec(part);
 			if (!m) return null;
 			values.add(ContractDiff.normalizeLiteral(m[1]));
 		}
@@ -8479,6 +8497,7 @@ var ContractDiff = class ContractDiff {
 		const clause = `(?:(${EXPR})\\s*${opGuard}\\s*(${LITERAL})|(${LITERAL})\\s*${opGuard}\\s*(${EXPR}))`;
 		const chainRe = new RegExp(`${clause}(?:\\s*${escapedJoin}\\s*${clause})*`, "g");
 		const clauseRe = new RegExp(clause, "g");
+		const lineOf = ContractDiff.lineCounter(text);
 		const out = [];
 		for (const match of text.matchAll(chainRe)) {
 			const raw = match[0];
@@ -8490,7 +8509,7 @@ var ContractDiff = class ContractDiff {
 				set.add(lit);
 				bySubject.set(subject, set);
 			}
-			const line = ContractDiff.lineAt(text, match.index ?? 0);
+			const line = lineOf(match.index);
 			for (const [subject, values] of bySubject) out.push({
 				key: `chain:${joiner}:${op}:${subject}`,
 				subject,
@@ -8503,6 +8522,7 @@ var ContractDiff = class ContractDiff {
 	/** `[ "open", "doing" ].includes(expr)` */
 	static extractIncludes(text) {
 		const re = new RegExp(`\\[([^\\[\\]]+)\\]\\s*\\.\\s*includes\\s*\\(\\s*(${EXPR})\\s*\\)`, "g");
+		const lineOf = ContractDiff.lineCounter(text);
 		const out = [];
 		for (const match of text.matchAll(re)) {
 			const values = ContractDiff.parseLiteralList(match[1]);
@@ -8512,14 +8532,15 @@ var ContractDiff = class ContractDiff {
 				key: `includes:${subject}`,
 				subject,
 				values,
-				line: ContractDiff.lineAt(text, match.index ?? 0)
+				line: lineOf(match.index)
 			});
 		}
 		return out;
 	}
 	/** `const ALLOWED = ["open", "doing"]` or `new Set(["open", "doing"])` */
 	static extractCollections(text) {
-		const re = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:new\s+Set\s*\(\s*\[([^[\]]+)\]\s*\)|\[([^[\]]+)\]\s*(?:as\s+const)?)/g;
+		const re = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]{1,300})?=\s*(?:new\s+Set\s*\(\s*\[([^[\]]+)\]\s*\)|\[([^[\]]+)\]\s*(?:as\s+const)?)/g;
+		const lineOf = ContractDiff.lineCounter(text);
 		const out = [];
 		for (const match of text.matchAll(re)) {
 			const inside = match[2] ?? match[3];
@@ -8531,14 +8552,15 @@ var ContractDiff = class ContractDiff {
 				key: `collection:${subject}`,
 				subject,
 				values,
-				line: ContractDiff.lineAt(text, match.index ?? 0)
+				line: lineOf(match.index)
 			});
 		}
 		return out;
 	}
 	/** `status: z.enum(["open", "doing"])` or `const Status = z.enum(["open", "doing"])` */
 	static extractZodEnums(text) {
-		const re = /([A-Za-z_$][\w$]*)\s*(?:=|:)\s*z\.enum\s*\(\s*\[([^[\]]+)\]\s*\)/g;
+		const re = /(?<![\w$])([A-Za-z_$][\w$]*)\s*(?:=|:)\s*z\.enum\s*\(\s*\[([^[\]]+)\]\s*\)/g;
+		const lineOf = ContractDiff.lineCounter(text);
 		const out = [];
 		for (const match of text.matchAll(re)) {
 			const values = ContractDiff.parseLiteralList(match[2]);
@@ -8548,14 +8570,15 @@ var ContractDiff = class ContractDiff {
 				key: `z.enum:${subject}`,
 				subject,
 				values,
-				line: ContractDiff.lineAt(text, match.index ?? 0)
+				line: lineOf(match.index)
 			});
 		}
 		return out;
 	}
 	/** `type Status = "open" | "doing" | "done"` */
 	static extractTypeUnions(text) {
-		const re = new RegExp(`\\btype\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*\\|?\\s*(${LITERAL}(?:\\s*\\|\\s*${LITERAL})+)\\s*(?:;|\\n|$)`, "g");
+		const re = new RegExp(`\\btype\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:\\|\\s*)?(${LITERAL}(?:\\s*\\|\\s*${LITERAL})+)\\s*(?:;|\\n|$)`, "g");
+		const lineOf = ContractDiff.lineCounter(text);
 		const out = [];
 		for (const match of text.matchAll(re)) {
 			const parts = ContractDiff.splitTopLevel(match[2], "|");
@@ -8565,59 +8588,55 @@ var ContractDiff = class ContractDiff {
 				key: `type:${subject}`,
 				subject,
 				values,
-				line: ContractDiff.lineAt(text, match.index ?? 0)
+				line: lineOf(match.index)
 			});
 		}
 		return out;
 	}
-	/** `switch (expr) { case "open": ... case "doing": ... }` */
+	/** `switch (expr) { case "open": ... case "doing": ... }`, each case with the switch it is in. */
 	static extractSwitches(text) {
-		const re = new RegExp(`\\bswitch\\s*\\(\\s*(${EXPR})\\s*\\)\\s*\\{`, "g");
-		const caseRe = new RegExp(`\\bcase\\s+(${LITERAL})\\s*:`, "g");
-		const out = [];
-		for (const match of text.matchAll(re)) {
-			const openIdx = (match.index ?? 0) + match[0].length - 1;
-			const body = ContractDiff.balancedBraces(text, openIdx);
-			if (!body) continue;
-			const values = /* @__PURE__ */ new Set();
-			for (const c of body.matchAll(caseRe)) values.add(ContractDiff.normalizeLiteral(c[1]));
-			if (values.size === 0) continue;
-			const subject = match[1].trim();
-			out.push({
-				key: `switch:${subject}`,
-				subject,
-				values,
-				line: ContractDiff.lineAt(text, match.index ?? 0)
-			});
+		const head = String.raw`\bswitch\s*\(\s*(${EXPR})\s*\)\s*\{`;
+		const start = new RegExp(head, "g");
+		const inside = new RegExp(String.raw`${head}|\bcase\s+(${LITERAL})\s*:|${QUOTED}|[{}]`, "g");
+		const all = [];
+		let neverClosed = 0;
+		while (neverClosed < MOST_UNCLOSED) {
+			const first = start.exec(text);
+			if (!first) break;
+			const found = [];
+			/** The braces open here: each with the switch it belongs to, if any. */
+			const open = [];
+			inside.lastIndex = first.index;
+			do {
+				const token = inside.exec(text);
+				if (!token) break;
+				const [what, subject, value] = token;
+				if (subject !== void 0) {
+					const one = {
+						at: token.index,
+						subject,
+						values: /* @__PURE__ */ new Set()
+					};
+					found.push(one);
+					open.push(one);
+				} else if (value !== void 0) open.at(-1)?.values.add(ContractDiff.normalizeLiteral(value));
+				else if (what === "{") open.push(null);
+				else if (what === "}") open.pop();
+			} while (open.length > 0);
+			if (open.length > 0) {
+				neverClosed++;
+				continue;
+			}
+			all.push(...found);
+			start.lastIndex = inside.lastIndex;
 		}
-		return out;
-	}
-	static balancedBraces(text, openIdx) {
-		let depth = 0;
-		let quote = null;
-		let escape = false;
-		for (let i = openIdx; i < text.length; i++) {
-			const ch = text[i];
-			if (escape) {
-				escape = false;
-				continue;
-			}
-			if (quote) {
-				if (ch === "\\") escape = true;
-				else if (ch === quote) quote = null;
-				continue;
-			}
-			if (ch === "\"" || ch === "'" || ch === "`") {
-				quote = ch;
-				continue;
-			}
-			if (ch === "{") depth++;
-			else if (ch === "}") {
-				depth--;
-				if (depth === 0) return text.slice(openIdx + 1, i);
-			}
-		}
-		return null;
+		const lineOf = ContractDiff.lineCounter(text);
+		return all.filter(({ values }) => values.size > 0).map(({ at, subject, values }) => ({
+			key: `switch:${subject}`,
+			subject,
+			values,
+			line: lineOf(at)
+		}));
 	}
 };
 // src/lib/editor/theme.ts
@@ -9039,7 +9058,8 @@ function changeChecks(input) {
 		detail: "Type-checking with tsc…"
 	} : tsc?.state === "done" ? tscRow(tsc, typed, snapshot) : tsc?.state === "unavailable" ? {
 		...light,
-		detail: `${light.detail} (tsc did not run: ${tsc.reason})`
+		detail: `${light.detail} (tsc did not run: ${tsc.reason})`,
+		unloaded: tsc.unloaded
 	} : light;
 	const preview = render === null ? {
 		id: "preview",
@@ -9234,7 +9254,8 @@ function hookRow(run) {
 		id,
 		label,
 		status: "skip",
-		detail: `Not run: ${run.reason}`
+		detail: `Not run: ${run.reason}`,
+		unloaded: run.unloaded
 	};
 	if (run.passed) return {
 		id,
@@ -9265,7 +9286,8 @@ function browserRow(browser) {
 		id: "tests",
 		label: "Tests",
 		status: "skip",
-		detail: `Not run: ${browser.reason}`
+		detail: `Not run: ${browser.reason}`,
+		unloaded: browser.unloaded
 	};
 	if (browser.state === "running") return {
 		id: "tests",
@@ -10018,7 +10040,7 @@ function pathsToCheck(after, changed) {
 	return [...targets, ...importers];
 }
 // src/lib/workspace/tsconfig-for.ts
-const join$7 = (dir, rel) => normalize$1(dir ? `${dir}/${rel}` : rel);
+const join$8 = (dir, rel) => normalize$1(dir ? `${dir}/${rel}` : rel);
 /** `a/./b/../c` → `a/c`, without a leading `./` or `/`. */
 function normalize$1(path) {
 	const out = [];
@@ -10070,8 +10092,8 @@ function referenced(files, config, configPath) {
 	for (const ref of Array.isArray(config.references) ? config.references : []) {
 		const target = ref?.path;
 		if (typeof target !== "string") continue;
-		const path = join$7(dir, target);
-		const file = path.endsWith(".json") ? path : join$7(path, "tsconfig.json");
+		const path = join$8(dir, target);
+		const file = path.endsWith(".json") ? path : join$8(path, "tsconfig.json");
 		if (files[file] !== void 0) out.push(file);
 	}
 	return out;
@@ -160479,6 +160501,33 @@ function packageScope(cwd, rev) {
 	}
 	return null;
 }
+// src/lib/github/as-written.ts
+/**
+* Words nobody wrote as Markdown, such as a compiler's message or a file's
+* name, as the Markdown that shows them as they are. Put into a comment as they
+* come, `Promise<string>` loses its `<string>` (GitHub drops a tag it does not
+* know), `src/__tests__/cart.ts` turns bold and loses its underscores, and
+* `@ts-expect-error` or `#333` links to, and tells, whoever has that name or
+* whatever has that number. So markup is escaped, and what GitHub would link
+* stands in code, where it does not. What is in backticks already stays code.
+*/
+const HTML = {
+	"&": "&amp;",
+	"<": "&lt;",
+	">": "&gt;"
+};
+/**
+* Code, or an address, which stay as they are; a name or a number GitHub links (not one in a path);
+* a character of markup. Two pieces of code that touch would read as one, so neither is one then.
+*/
+const SPECIAL = /((?<!`)`[^`\n]+`(?![`@#])|https?:\/\/[^\s<>`|]+)|(?<![\w./])(@[A-Za-z0-9](?:[\w./-]*\w)?|#\d+\b)(?!`)|[&<>\\`*_[\]~]/g;
+function asWritten(text) {
+	return text.replace(SPECIAL, (part, kept, linked) => kept ? kept : linked ? `\`${linked}\`` : HTML[part] ?? `\\${part}`);
+}
+/** The same on one line, in a table's cell, where a pipe would end the cell. */
+function asCell(text) {
+	return asWritten(text.replace(/\s+/g, " ").trim()).replace(/\|/g, "\\|");
+}
 // src/lib/github/diff-link.ts
 /**
 * Where a file's change is on a pull request's Files tab: GitHub names each file's place by the
@@ -160698,7 +160747,6 @@ function consoleText(rows, meta) {
 	if (meta.notChecked.length > 0) lines.push(`Not checked: ${listed(meta.notChecked, 10)} (binary, or over 1 MB).`);
 	return lines.join("\n");
 }
-const cell = (text) => text.replace(/\|/g, "\\|").replace(/\n/g, " ");
 const SITE = "https://aperturesais.grok.me";
 /** The pull request's page on Aperture's public checker, which anyone can open. */
 function checkLink(pull) {
@@ -160728,13 +160776,13 @@ function commentMarkdown(rows, meta, pull, runUrl) {
 		COMMENT_MARKER,
 		badgeMarkdown(verdict(rows), pull),
 		"",
-		...mistake ? [`**${mistake}**`, ""] : [],
+		...mistake ? [`**${asWritten(mistake)}**`, ""] : [],
 		mistake ? headline(rows, meta) : `**${headline(rows, meta)}**`,
 		"",
 		"| | Check | Result |",
 		"|---|---|---|"
 	];
-	for (const row of shownRows(rows)) lines.push(`| ${MARK[row.status] ?? "?"} | ${cell(row.label)} | ${cell(row.detail.slice(0, 300))} |`);
+	for (const row of shownRows(rows)) lines.push(`| ${MARK[row.status] ?? "?"} | ${asCell(row.label)} | ${asCell(row.detail.slice(0, 300))} |`);
 	const picture = changeMapMarkdown(changeMap(meta.files ?? [], shownRows(rows)), 40, (path, line) => pullFileLink(pull, path, line));
 	if (picture) lines.push("", picture);
 	lines.push("", [`[See this result](${checkLink(pull)})`, runUrl ? `[Everything it found](${runUrl})` : null].filter(Boolean).join(" · "));
@@ -160751,9 +160799,9 @@ function summaryMarkdown(rows, meta, pull = null) {
 		"| | Check | Result |",
 		"|---|---|---|"
 	];
-	for (const row of shownRows(rows)) lines.push(`| ${MARK[row.status] ?? "?"} | ${cell(row.label)} | ${cell(row.detail)} |`);
+	for (const row of shownRows(rows)) lines.push(`| ${MARK[row.status] ?? "?"} | ${asCell(row.label)} | ${asCell(row.detail)} |`);
 	const red = shownRows(rows).filter((row) => row.status === "fail" && row.evidence);
-	for (const row of red) lines.push("", `<details><summary>${cell(row.label)}: everything it found</summary>`, "", "```", row.evidence.slice(0, 2e4), "```", "", "</details>");
+	for (const row of red) lines.push("", `<details><summary>${row.label.replace(/&/g, "&amp;").replace(/</g, "&lt;")}: everything it found</summary>`, "", "```", row.evidence.slice(0, 2e4), "```", "", "</details>");
 	const picture = changeMapMarkdown(changeMap(meta.files ?? [], shownRows(rows)), 40, pull ? (path, line) => pullFileLink(pull, path, line) : void 0);
 	if (picture) lines.push("", picture);
 	const scoped = scopeNote(meta);
@@ -161255,6 +161303,331 @@ var TestCommands = class TestCommands {
 	}
 };
 const PYTHON = /\.py$|(^|\/)(pyproject\.toml|setup\.cfg|tox\.ini|pytest\.ini|uv\.lock|requirements[^/]*\.txt)$/;
+// packages/agent-check/src/verify.ts
+/**
+* Additional read-only verification scripts a project defines in package.json,
+* such as golden:check. This filters accidental side effects; it is not a
+* sandbox, and these scripts run the pull request's code like its tests.
+*/
+const SAFE_NAME = /^[a-z][a-z0-9]*(?:[:-][a-z0-9]+)*$/;
+const VERIFY_NAME = /^(?:(?:check|verify|validate)(?:[:-].+)?|.+[:-](?:check|verify|validate)|(?:test|tests)[:-](?:golden|goldens|snapshot|snapshots|contract|contracts)|(?:golden|goldens|snapshot|snapshots)[:-]test)$/;
+const STANDARD = /* @__PURE__ */ new Set([
+	"build",
+	"lint",
+	"typecheck",
+	"type-check",
+	"types",
+	"test",
+	"tests"
+]);
+const UNSAFE = new Set("rm rmdir del delete remove destroy drop clean cleanup clear purge prune rimraf reset kill sudo fix fixes autofix write writes rewrite overwrite update updates upgrade record generate gen codegen apply seed migrate sync refresh patch bump install uninstall watch watchall watchmode dev develop development serve server start preview interactive ui storybook nodemon deploy deployment publish release upload push promote prod production staging curl wget e2e live online network toolchain".split(" "));
+function normalizeCommand(command) {
+	return command.trim().replace(/\s+/g, " ").replace(/\s*&&\s*/g, " && ");
+}
+function own(scripts, name) {
+	const value = Object.hasOwn(scripts, name) ? scripts[name] : void 0;
+	return typeof value === "string" && value.trim() ? value : void 0;
+}
+function unsafe(text) {
+	return text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((word) => UNSAFE.has(word));
+}
+function manifestScripts(raw) {
+	try {
+		const scripts = JSON.parse(raw ?? "")?.scripts;
+		return scripts !== null && typeof scripts === "object" && !Array.isArray(scripts) ? scripts : {};
+	} catch {
+		return {};
+	}
+}
+function tokens(command) {
+	return (command.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? []).map((token) => {
+		const first = token[0];
+		return token.length >= 2 && (first === "\"" || first === "'") && token.endsWith(first) ? token.slice(1, -1) : token;
+	});
+}
+/** Undefined when this is not a package manager command; name null when it is not a plain script call. */
+function reference(command) {
+	const [pm, ...rest] = tokens(command.trim());
+	if (pm !== "npm" && pm !== "pnpm" && pm !== "yarn" && !(pm === "bun" && rest[0] === "run")) return void 0;
+	if (rest[0] === "run" || rest[0] === "run-script") {
+		const at = rest[1] === "--silent" || rest[1] === "-s" ? 2 : 1;
+		return { name: rest.length === at + 1 ? rest[at] : null };
+	}
+	if (rest[0] === "test") return { name: rest.length === 1 ? "test" : null };
+	if (pm === "pnpm" || pm === "yarn") return { name: rest.length === 1 ? rest[0] : null };
+	return { name: null };
+}
+function allowed(args) {
+	const [bin, ...rest] = args;
+	const has = (...flags) => rest.some((arg) => flags.includes(arg));
+	if (has("-u", "-w")) return false;
+	switch (bin) {
+		case "node":
+		case "tsx":
+		case "ts-node": return rest.length > 0 && !rest.some((arg) => /^(?:-e|-p|-pe|-ep|-i|--eval|--print|--interactive|--inspect.*|--input-type)(?:=|$)/.test(arg));
+		case "bun": return rest[0] === "test" || rest[0] !== void 0 && /\.[cm]?[jt]sx?$/.test(rest[0]);
+		case "python":
+		case "python3":
+			if (rest[0] === "-m") return [
+				"pytest",
+				"unittest",
+				"mypy",
+				"flake8"
+			].includes(rest[1] ?? "");
+			return rest[0] !== void 0 && !rest[0].startsWith("-");
+		case "vitest": return rest[0] === "run" || rest.includes("--run");
+		case "prettier": return has("--check", "--list-different", "-c", "-l");
+		case "biome": return [
+			"check",
+			"lint",
+			"ci"
+		].includes(rest[0] ?? "");
+		case "ruff": return rest[0] === "check" || rest[0] === "format" && has("--check", "--diff");
+		case "black": return has("--check", "--diff");
+		case "git": return rest[0] === "diff" && has("--check", "--exit-code", "--quiet") && !rest.some((arg) => arg.startsWith("--output") || arg === "--ext-diff");
+		case "tsc":
+		case "vue-tsc":
+		case "svelte-check":
+		case "eslint":
+		case "oxlint":
+		case "stylelint":
+		case "knip":
+		case "tsd":
+		case "madge":
+		case "jest":
+		case "mocha":
+		case "ava":
+		case "pytest":
+		case "mypy":
+		case "flake8":
+		case "diff":
+		case "cmp": return true;
+		default: return false;
+	}
+}
+var Expansion = class {
+	budget = 200;
+	scripts;
+	safe;
+	constructor(scripts, safe) {
+		this.scripts = scripts;
+		this.safe = safe;
+	}
+	script(name, stack = []) {
+		const command = own(this.scripts, name);
+		if (command === void 0 || stack.includes(name) || stack.length > 30 || --this.budget < 0) return null;
+		if (this.safe && unsafe(name)) return null;
+		const next = [...stack, name];
+		const out = [];
+		for (const part of [
+			own(this.scripts, "pre" + name),
+			command,
+			own(this.scripts, "post" + name)
+		]) {
+			if (part === void 0) continue;
+			const result = this.command(part, next);
+			if (result === null) return null;
+			out.push(...result);
+		}
+		return out;
+	}
+	command(command, stack = []) {
+		const out = [];
+		for (const raw of command.split("&&")) {
+			const part = normalizeCommand(raw);
+			if (!part) return null;
+			if (this.safe && (/[;&|<>$\x60\\\r\n()^]/.test(part) || unsafe(part))) return null;
+			const args = tokens(part);
+			let start = 0;
+			while (start < args.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(args[start])) start++;
+			const actual = args.slice(start);
+			const ref = reference(start === 0 ? part : actual.join(" "));
+			if (start === 0 && ref?.name && own(this.scripts, ref.name) !== void 0) {
+				const nested = this.script(ref.name, stack);
+				if (nested === null) return null;
+				out.push(...nested);
+			} else {
+				if (this.safe && (ref !== void 0 || !allowed(actual))) return null;
+				out.push(part);
+			}
+		}
+		return out;
+	}
+};
+function expand(scripts, name, safe = false) {
+	return new Expansion(scripts, safe).script(name);
+}
+/** Whether every part only repeats the project's standard build, lint, type or test checks. */
+function repeatsStandard(scripts, name, stack = []) {
+	const command = own(scripts, name);
+	if (command === void 0 || stack.includes(name)) return false;
+	const same = (part) => [...STANDARD].some((standard) => {
+		const existing = own(scripts, standard);
+		return existing !== void 0 && standard !== name && normalizeCommand(existing) === part;
+	});
+	if (same(normalizeCommand(command))) return true;
+	return command.split("&&").map((part) => normalizeCommand(part)).every((part) => {
+		const ref = reference(part);
+		if (ref?.name) {
+			if (STANDARD.has(ref.name)) return own(scripts, ref.name) !== void 0;
+			return repeatsStandard(scripts, ref.name, [...stack, name]);
+		}
+		return same(part);
+	});
+}
+/** Safe verification scripts in manifest order, without repeating checks that already run. */
+function detectVerification(scripts, executed) {
+	const candidates = [];
+	for (const name of Object.keys(scripts)) {
+		if (!SAFE_NAME.test(name) || !VERIFY_NAME.test(name) || STANDARD.has(name)) continue;
+		const leaves = expand(scripts, name, true);
+		if (leaves === null || leaves.length === 0 || repeatsStandard(scripts, name)) continue;
+		candidates.push({
+			name,
+			leaves
+		});
+	}
+	const covered = /* @__PURE__ */ new Set();
+	const direct = executed ? reference(executed)?.name : void 0;
+	if (executed) {
+		const expanded = direct ? expand(scripts, direct) : new Expansion(scripts, false).command(executed);
+		for (const leaf of expanded ?? [normalizeCommand(executed)]) covered.add(leaf);
+	}
+	const selected = /* @__PURE__ */ new Set();
+	const ordered = [...candidates].sort((a, b) => new Set(a.leaves).size - new Set(b.leaves).size);
+	for (const candidate of ordered) {
+		if (candidate.name === direct) continue;
+		if (candidate.leaves.every((leaf) => covered.has(leaf))) continue;
+		selected.add(candidate.name);
+		for (const leaf of candidate.leaves) covered.add(leaf);
+	}
+	return candidates.filter((candidate) => selected.has(candidate.name)).map((c) => c.name);
+}
+function planFor(pm, script, dir) {
+	return {
+		script,
+		...pm !== "npm" ? { command: pm + " run " + script } : {},
+		...dir ? { dir } : {}
+	};
+}
+function basePackageManager(files, prefix) {
+	let pm = "npm";
+	try {
+		const pinned = JSON.parse(files[prefix + "package.json"] ?? "")?.packageManager;
+		const name = typeof pinned === "string" ? pinned.split("@")[0] : void 0;
+		if (name === "npm" || name === "pnpm" || name === "yarn" || name === "bun") pm = name;
+		else if (files[prefix + "pnpm-lock.yaml"] !== void 0) pm = "pnpm";
+		else if (files[prefix + "yarn.lock"] !== void 0) pm = "yarn";
+		else if (files[prefix + "bun.lock"] !== void 0 || files[prefix + "bun.lockb"] !== void 0) pm = "bun";
+	} catch {}
+	return pm !== "npm" && TestCommands.onPath(pm) ? pm : "npm";
+}
+/** Runs each detected verification script, and on failure the same script at the base. */
+function verificationRows(options, rev, plan, dir) {
+	const folder = TestPlans.folder(options.cwd, dir);
+	if ("error" in folder) return [];
+	let raw;
+	try {
+		raw = (0, node_fs.readFileSync)((0, node_path.join)(folder.path, "package.json"), "utf8");
+	} catch {
+		return [];
+	}
+	const executed = plan ? plan.command ?? "npm run " + plan.script : void 0;
+	const names = detectVerification(manifestScripts(raw), executed);
+	if (names.length === 0) return [];
+	const prefix = dir ? dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/" : "";
+	const baseFiles = readAt(rev, [
+		"package.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+		"bun.lock",
+		"bun.lockb"
+	].map((file) => prefix + file), options.cwd);
+	const baseScripts = manifestScripts(baseFiles[prefix + "package.json"]);
+	const headPm = TestCommands.packageManager(folder.path);
+	const chosen = headPm !== "npm" && TestCommands.onPath(headPm) ? headPm : "npm";
+	const basePm = basePackageManager(baseFiles, prefix);
+	const runner = options.testRunner;
+	const problem = runner ? null : Install.problem(options.cwd) ?? (dir ? Install.problem(folder.path) : null);
+	return names.map((name) => {
+		const headPlan = runner ? { script: name } : planFor(chosen, name, dir);
+		const row = {
+			id: "verify:" + name,
+			label: name
+		};
+		if (problem) return {
+			...row,
+			status: "skip",
+			detail: "Not run: " + problem
+		};
+		const head = runner ? runner(options.cwd, name, options.timeoutMs, (0, node_path.join)(options.cwd, "node_modules")) : runTests(options.cwd, headPlan, options.timeoutMs);
+		if (!head.ran) return {
+			...row,
+			status: "warn",
+			detail: "Not run: " + head.reason
+		};
+		if (head.passed) return {
+			...row,
+			status: "pass",
+			detail: TestPlans.describe(headPlan) + " passed " + (options.testsWhere ?? "on this runner") + "."
+		};
+		const failed = {
+			...row,
+			detail: head.detail,
+			evidence: head.evidence
+		};
+		if (own(baseScripts, name) === void 0) return {
+			...failed,
+			status: "fail",
+			detail: "New verification script failed, and the base has no \"" + name + "\": " + head.detail
+		};
+		if (expand(baseScripts, name, true) === null) return {
+			...failed,
+			status: "warn",
+			detail: head.detail + ". The base script is not a safe verification script, so it was not run to compare."
+		};
+		const basePlan = runner ? { script: name } : planFor(basePm, name, dir);
+		const base = baseFromCacheOrRun(options.baseline, options.baselineDir, rev, "verify\0" + TestPlans.key(basePlan), () => runTestsAtBase(options.cwd, rev, basePlan, options.timeoutMs, runner));
+		return compare(row.id, row.label, head, base);
+	});
+}
+function compare(id, label, head, base) {
+	const note = base.cached ? " Compared with a cached baseline for this base." : "";
+	const row = {
+		id,
+		label,
+		detail: head.detail + note,
+		evidence: head.evidence
+	};
+	const before = base.run;
+	if (before === null || !before.ran) return {
+		...row,
+		status: "warn",
+		detail: head.detail + ". The base could not be run to compare." + note
+	};
+	if (head.timedOut) {
+		const detail = head.detail.replace(/\.$/, "");
+		return before.timedOut ? {
+			...row,
+			status: "warn",
+			detail: "Timed out, not blamed on this change: " + detail + ", and the base did not finish either." + note
+		} : {
+			...row,
+			status: "fail",
+			detail: detail + ", and the base finished in that time." + note
+		};
+	}
+	if (!before.passed) return {
+		...row,
+		status: "warn",
+		detail: "Already failing before this change: " + head.detail + note
+	};
+	return {
+		...row,
+		status: "fail",
+		detail: "Passed on the base, failed on this change: " + head.detail + note
+	};
+}
 // src/lib/github/open-pulls.ts
 /**
 * Other open pull requests, for maintainer mode's possible-duplicate review.
@@ -161735,6 +162108,12 @@ function check(given) {
 		...row,
 		detail: `${row.detail} Checked with TypeScript ${compiler.version}, as this project is on TypeScript ${tsMajor}.`
 	} : row);
+	if (code && options.runTests && !(options.testRunner && (options.testCommand || options.testDir))) {
+		const plan = planned && "plan" in planned ? planned.plan : null;
+		const dir = options.testRunner ? void 0 : options.testDir ?? TestPlans.fromChecks(project.before[".aperture/checks.json"]).dir;
+		const ranTests = rows.some((row) => row.id === "tests" && row.status !== "skip");
+		rows.push(...verificationRows(options, rev, ranTests ? plan : null, dir));
+	}
 	const maintainer = maintainerRow({
 		config: parseMaintainerConfig(project.before[CHECKS_PATH], options.mode ?? "default"),
 		files: changedForMaintainer(options.cwd, rev, [
